@@ -8,8 +8,10 @@ import random
 import re
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import wraps
 from typing import Any, Callable
 
@@ -84,6 +86,7 @@ _FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MIN_SECONDS = 2.0
 _FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MAX_SECONDS = 6.0
 _FUNPAY_ORDER_CACHE: dict[str, tuple[float, dict]] = {}
 _FUNPAY_ORDER_CACHE_TTL_SECONDS = 180.0
+_FUNPAY_ENGINE_ORDER_CACHE: dict[str, tuple[float, dict]] = {}
 _FUNPAY_ACCOUNT_CACHE: dict[tuple[str, str], tuple[float, Any]] = {}
 _FUNPAY_ACCOUNT_CACHE_TTL_SECONDS = 3600.0
 _FUNPAY_ACCOUNT_CACHE_LOCK = threading.Lock()
@@ -243,16 +246,33 @@ def _funpay_wait_for_global_cooldown_sync(context: str) -> None:
 
 
 async def _funpay_wait_for_global_cooldown_async(context: str) -> None:
-    remaining = _FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS - time.monotonic()
-    if remaining <= 0:
-        return
-    logging.info(
-        "FunPay global cooldown active before %s (%s), sleeping %.1fs",
-        context,
-        _FUNPAY_GLOBAL_COOLDOWN_REASON or "unknown",
-        remaining,
-    )
-    await asyncio.sleep(remaining)
+    while True:
+        remaining = _FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS - time.monotonic()
+        if remaining <= 0:
+            return
+        logging.info("FunPay cooldown before %s: %.1fs", context, remaining)
+        await asyncio.sleep(remaining)
+
+
+@asynccontextmanager
+async def _funpay_operation_guard(context: str):
+    """
+    Serialize FunPay send operations and keep a minimum gap between them.
+    Prevents parallel FunPayBotEngine sessions when admin sends data/codes quickly.
+    """
+    async with get_funpay_op_lock():
+        await _funpay_wait_for_global_cooldown_async(context)
+        global _FUNPAY_LAST_SEND_TS
+        now_ts = time.monotonic()
+        if _FUNPAY_LAST_SEND_TS > 0:
+            elapsed = now_ts - _FUNPAY_LAST_SEND_TS
+            gap = _FUNPAY_MIN_SEND_INTERVAL_SECONDS
+            if elapsed < gap:
+                await asyncio.sleep(gap - elapsed)
+        try:
+            yield
+        finally:
+            _FUNPAY_LAST_SEND_TS = time.monotonic()
 
 
 def funpay_toggle_auto_raise() -> bool:
@@ -322,8 +342,56 @@ def _funpay_build_loaded_account_sync(golden_key: str, user_agent: str | None = 
 
 
 def _funpay_is_rate_limit_error(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    for obj in (exc, response):
+        for attr in ("status", "status_code"):
+            if getattr(obj, attr, None) == 429:
+                return True
     text = str(exc)
     return "429" in text or "Too Many Requests" in text
+
+
+class FunPayRateLimitError(RuntimeError):
+    pass
+
+
+def _funpay_note_rate_limit(exc: Exception, context: str, attempt: int = 0) -> FunPayRateLimitError:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) or getattr(exc, "headers", None) or {}
+    retry_after = headers.get("Retry-After") or headers.get("retry-after")
+    delay = 60.0 * (2 ** min(attempt, 3)) + random.uniform(0.0, 10.0)
+    if retry_after is not None:
+        try:
+            server_delay = float(retry_after)
+        except (ValueError, TypeError):
+            try:
+                retry_date = parsedate_to_datetime(str(retry_after))
+                server_delay = retry_date.timestamp() - time.time()
+            except (ValueError, TypeError, OverflowError):
+                server_delay = 0.0
+        delay = max(delay, server_delay)
+    _funpay_set_global_cooldown(delay, f"engine:{context}")
+    logging.warning("FunPay rate limit detected: %s; pause %.0fs", context, delay)
+    return FunPayRateLimitError(
+        f"FunPay временно ограничил запросы (HTTP 429). Пауза около {delay:.0f} сек. "
+        "Доставка сообщения не подтверждена; повторите отправку после паузы."
+    )
+
+
+async def _funpay_engine_read_async(method, *args, retry_on_rate_limit: bool = True):
+    # Only reads are retried: replaying a send can deliver credentials twice.
+    context = getattr(method, "__name__", "read")
+    attempts = 2 if retry_on_rate_limit else 1
+    for attempt in range(attempts):
+        await _funpay_wait_for_global_cooldown_async(context)
+        try:
+            return await _funpay_maybe_await(method(*args))
+        except Exception as exc:
+            if not _funpay_is_rate_limit_error(exc):
+                raise
+            error = _funpay_note_rate_limit(exc, context, attempt)
+            if attempt == attempts - 1:
+                raise error from exc
 
 
 def _funpay_truncate(text: str | None, limit: int = 500) -> str:
@@ -593,6 +661,11 @@ async def _funpay_engine_resolve_order_record_async(
     if not normalized_id:
         return {"error": "Пустой order_id"}
 
+    cached = _FUNPAY_ENGINE_ORDER_CACHE.get(normalized_id)
+    if cached and time.monotonic() - cached[0] < _FUNPAY_ORDER_CACHE_TTL_SECONDS:
+        return dict(cached[1])
+    _FUNPAY_ENGINE_ORDER_CACHE.pop(normalized_id, None)
+
     candidate_method_sets = (
         ("get_order", "getOrder", "get_order_page", "getOrderPage"),
         ("getNewOrders", "getLastOrders"),
@@ -620,9 +693,11 @@ async def _funpay_engine_resolve_order_record_async(
                 continue
             try:
                 if method_name in {"getNewOrders", "getLastOrders", "getDialogs"}:
-                    payload = await _funpay_maybe_await(method())
+                    payload = await _funpay_engine_read_async(method)
                 else:
-                    payload = await _funpay_maybe_await(method(normalized_id))
+                    payload = await _funpay_engine_read_async(method, normalized_id)
+            except FunPayRateLimitError:
+                raise
             except Exception as e:
                 debug.setdefault("lookup_errors", []).append(f"{method_name}:{e}")
                 continue
@@ -713,6 +788,9 @@ async def _funpay_engine_resolve_order_record_async(
                         "text_parts": text_parts[:10],
                     },
                 }
+                if result.get("chat_id") is not None:
+                    cached_result = {**result, "chat_target": None}
+                    _FUNPAY_ENGINE_ORDER_CACHE[normalized_id] = (time.monotonic(), cached_result)
                 return result
 
     chat_page_method_names = ("get_chat_page", "get_chat_history", "get_chat")
@@ -721,10 +799,14 @@ async def _funpay_engine_resolve_order_record_async(
         if method is None:
             continue
         try:
-            chat_payload = await _funpay_maybe_await(method(normalized_id))
+            chat_payload = await _funpay_engine_read_async(method, normalized_id)
+        except FunPayRateLimitError:
+            raise
         except TypeError:
             try:
-                chat_payload = await _funpay_maybe_await(method())
+                chat_payload = await _funpay_engine_read_async(method)
+            except FunPayRateLimitError:
+                raise
             except Exception as e:
                 debug.setdefault("chat_lookup_errors", []).append(f"{method_name}:{e}")
                 continue
@@ -818,9 +900,11 @@ async def _funpay_engine_resolve_chat_id_async(bot, buyer_username: str | None) 
             continue
         try:
             try:
-                payload = await _funpay_maybe_await(method(buyer_username, True))
+                payload = await _funpay_engine_read_async(method, buyer_username, True, retry_on_rate_limit=False)
             except TypeError:
-                payload = await _funpay_maybe_await(method(buyer_username))
+                payload = await _funpay_engine_read_async(method, buyer_username, retry_on_rate_limit=False)
+        except FunPayRateLimitError:
+            raise
         except Exception:
             continue
         chat_id = _funpay_extract_chat_id(payload)
@@ -840,10 +924,14 @@ async def _funpay_engine_resolve_chat_target_from_order_async(order_obj) -> Any 
         if method is None:
             continue
         try:
-            target = await _funpay_maybe_await(method())
+            target = await _funpay_engine_read_async(method)
+        except FunPayRateLimitError:
+            raise
         except TypeError:
             try:
-                target = await _funpay_maybe_await(method(order_obj))
+                target = await _funpay_engine_read_async(method, order_obj)
+            except FunPayRateLimitError:
+                raise
             except Exception:
                 continue
         except Exception:
@@ -861,11 +949,13 @@ async def _funpay_engine_resolve_chat_target_async(bot, chat_id: int | str | Non
                 continue
             try:
                 try:
-                    target = await _funpay_maybe_await(method(buyer_username, True))
+                    target = await _funpay_engine_read_async(method, buyer_username, True, retry_on_rate_limit=False)
                 except TypeError:
-                    target = await _funpay_maybe_await(method(buyer_username))
+                    target = await _funpay_engine_read_async(method, buyer_username, retry_on_rate_limit=False)
                 if target is not None:
                     return target
+            except FunPayRateLimitError:
+                raise
             except Exception:
                 continue
 
@@ -875,9 +965,11 @@ async def _funpay_engine_resolve_chat_target_async(bot, chat_id: int | str | Non
             if method is None:
                 continue
             try:
-                target = await _funpay_maybe_await(method(chat_id))
+                target = await _funpay_engine_read_async(method, chat_id, retry_on_rate_limit=False)
                 if target is not None:
                     return target
+            except FunPayRateLimitError:
+                raise
             except Exception:
                 continue
     return None
@@ -911,6 +1003,8 @@ async def _funpay_engine_send_message_async(
                 await _funpay_maybe_await(candidate.send_message(message_text))
                 return
             except Exception as e:
+                if _funpay_is_rate_limit_error(e):
+                    raise _funpay_note_rate_limit(e, context) from e
                 if "NoneType" in str(e) and "text" in str(e):
                     logging.warning("FunPay %s sent, but engine raised harmless error: %s", context, e)
                     return
@@ -922,6 +1016,8 @@ async def _funpay_engine_send_message_async(
                 await _funpay_maybe_await(method(candidate, message_text))
                 return
             except Exception as e:
+                if _funpay_is_rate_limit_error(e):
+                    raise _funpay_note_rate_limit(e, context) from e
                 if "NoneType" in str(e) and "text" in str(e):
                     logging.warning("FunPay %s sent, but engine raised harmless error: %s", context, e)
                     return
@@ -2041,17 +2137,20 @@ async def funpay_send_chat_message(chat_id: int | str, message_text: str, user_a
     golden_key = resolve_funpay_golden_key()
     if not golden_key:
         raise RuntimeError("FunPay golden key не задан")
-    if _funpay_engine_backend_enabled():
-        bot = None
-        try:
-            bot = await _funpay_engine_build_bot_async(user_agent)
-            await _funpay_engine_send_message_async(bot, chat_id, message_text, context="chat message")
-            return
-        except Exception as e:
-            logging.warning("FunPayBotEngine chat send fallback to FunPayAPI: %s", _funpay_describe_response_error(e))
-        finally:
-            await _funpay_engine_close_bot_async(bot)
-    await _funpay_submit_io_job("funpay_send_chat_message", _funpay_send_chat_message_sync, chat_id, message_text, user_agent)
+    async with _funpay_operation_guard("funpay_send_chat_message"):
+        if _funpay_engine_backend_enabled():
+            bot = None
+            try:
+                bot = await _funpay_engine_build_bot_async(user_agent)
+                await _funpay_engine_send_message_async(bot, chat_id, message_text, context="chat message")
+                return
+            except FunPayRateLimitError:
+                raise
+            except Exception as e:
+                logging.warning("FunPayBotEngine chat send fallback to FunPayAPI: %s", _funpay_describe_response_error(e))
+            finally:
+                await _funpay_engine_close_bot_async(bot)
+        await _funpay_submit_io_job("funpay_send_chat_message", _funpay_send_chat_message_sync, chat_id, message_text, user_agent)
 
 
 async def funpay_send_initial_order_message(
@@ -2069,6 +2168,33 @@ async def funpay_send_initial_order_message(
     golden_key = resolve_funpay_golden_key()
     if not golden_key:
         return {"error": "FunPay golden key не задан"}
+    async with _funpay_operation_guard("funpay_send_initial_order_message"):
+        return await _funpay_send_initial_order_message_impl(
+            order_id,
+            steam_login,
+            steam_password,
+            faceit_email,
+            faceit_password,
+            include_faceit,
+            persist_account_id,
+            fallback_chat_id,
+            fallback_buyer_username,
+            user_agent,
+        )
+
+
+async def _funpay_send_initial_order_message_impl(
+    order_id: str,
+    steam_login: str,
+    steam_password: str,
+    faceit_email: str | None = None,
+    faceit_password: str | None = None,
+    include_faceit: bool = True,
+    persist_account_id: int | None = None,
+    fallback_chat_id: int | str | None = None,
+    fallback_buyer_username: str | None = None,
+    user_agent: str | None = None,
+) -> dict:
     if _funpay_engine_backend_enabled():
         bot = None
         try:
@@ -2190,6 +2316,31 @@ async def funpay_send_code_to_order(
     golden_key = resolve_funpay_golden_key()
     if not golden_key:
         return {"error": "FunPay golden key не задан"}
+    async with _funpay_operation_guard("funpay_send_code_to_order"):
+        return await _funpay_send_code_to_order_impl(
+            order_id,
+            code_type,
+            account_login,
+            steam_shared_secret,
+            faceit_2fa_secret,
+            persist_account_id,
+            fallback_chat_id,
+            fallback_buyer_username,
+            user_agent,
+        )
+
+
+async def _funpay_send_code_to_order_impl(
+    order_id: str,
+    code_type: str,
+    account_login: str | None = None,
+    steam_shared_secret: str | None = None,
+    faceit_2fa_secret: str | None = None,
+    persist_account_id: int | None = None,
+    fallback_chat_id: int | str | None = None,
+    fallback_buyer_username: str | None = None,
+    user_agent: str | None = None,
+) -> dict:
     if _funpay_engine_backend_enabled():
         bot = None
         try:
@@ -2218,7 +2369,7 @@ async def funpay_send_code_to_order(
                 chat_id = _funpay_extract_chat_id(chat_target)
             if chat_id is None and buyer_username:
                 chat_id = await _funpay_engine_resolve_chat_id_async(bot, buyer_username)
-            if chat_id is None and buyer_username is None:
+            if chat_id is None:
                 raise RuntimeError(
                     "Не удалось определить чат заказа\n"
                     + _funpay_format_order_debug_text(
@@ -2305,7 +2456,7 @@ async def run_funpay_io_worker() -> None:
                 if not job.future.cancelled():
                     job.future.set_result(result)
                 logging.info("FunPay job finished: %s", job.label)
-                await asyncio.sleep(5)
+                await asyncio.sleep(1)
             except Exception as e:
                 if not job.future.cancelled():
                     job.future.set_exception(e)
