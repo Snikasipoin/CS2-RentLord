@@ -105,6 +105,9 @@ _FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS = 0.0
 _FUNPAY_GLOBAL_COOLDOWN_REASON = ""
 _FUNPAY_LISTENER_REQUESTS_DELAY_SECONDS = 8
 _FUNPAY_BACKEND_MODE = (os.getenv("FUNPAY_BACKEND") or "auto").strip().lower()
+_FUNPAY_ENGINE_CLIENT: Any = None
+_FUNPAY_ENGINE_CLIENT_IDENTITY: tuple[str, str] | None = None
+_FUNPAY_ENGINE_CLIENT_LOOP: asyncio.AbstractEventLoop | None = None
 
 
 def configure(runtime: FunPayRuntime) -> None:
@@ -589,6 +592,7 @@ async def _funpay_call_candidate_method(obj, method_names: tuple[str, ...], *arg
 
 
 async def _funpay_engine_build_bot_async(user_agent: str | None = None):
+    global _FUNPAY_ENGINE_CLIENT, _FUNPAY_ENGINE_CLIENT_IDENTITY, _FUNPAY_ENGINE_CLIENT_LOOP
     if not _funpay_engine_backend_enabled():
         raise RuntimeError("FunPayBotEngine backend is disabled or unavailable")
 
@@ -596,19 +600,38 @@ async def _funpay_engine_build_bot_async(user_agent: str | None = None):
     if not golden_key:
         raise RuntimeError("FunPay golden key не задан")
 
+    effective_agent = user_agent if user_agent is not None else resolve_funpay_user_agent()
+    identity = (golden_key, effective_agent or "")
+    loop = asyncio.get_running_loop()
+    if (_FUNPAY_ENGINE_CLIENT is not None
+            and _FUNPAY_ENGINE_CLIENT_IDENTITY == identity
+            and _FUNPAY_ENGINE_CLIENT_LOOP is loop):
+        return _FUNPAY_ENGINE_CLIENT
+
+    await shutdown_funpay_engine()
     kwargs = {"golden_key": golden_key}
-    if user_agent:
-        kwargs["user_agent"] = user_agent
+    parameters = inspect.signature(FunPayEngineBot).parameters
+    if effective_agent:
+        if "default_headers" in parameters:
+            kwargs["default_headers"] = {"User-Agent": effective_agent}
+        elif "user_agent" in parameters:
+            kwargs["user_agent"] = effective_agent
+        else:
+            raise RuntimeError("Installed FunPayBotEngine does not support configured User-Agent")
 
-    try:
-        return FunPayEngineBot(**kwargs)
-    except TypeError:
-        kwargs.pop("user_agent", None)
-        return FunPayEngineBot(**kwargs)
+    client = FunPayEngineBot(**kwargs)
+    _FUNPAY_ENGINE_CLIENT = client
+    _FUNPAY_ENGINE_CLIENT_IDENTITY = identity
+    _FUNPAY_ENGINE_CLIENT_LOOP = loop
+    _FUNPAY_ENGINE_ORDER_CACHE.clear()
+    return client
 
 
-async def _funpay_engine_close_bot_async(bot) -> None:
+async def _funpay_engine_close_bot_async(bot, *, force: bool = False) -> None:
     if bot is None:
+        return
+    # The shared client's cookies and connector live until shutdown or key/UA change.
+    if bot is _FUNPAY_ENGINE_CLIENT and not force:
         return
 
     async def _call_close(method) -> None:
@@ -636,6 +659,16 @@ async def _funpay_engine_close_bot_async(bot) -> None:
 
     for method_name in ("aclose", "close", "shutdown"):
         await _call_close(getattr(bot, method_name, None))
+
+
+async def shutdown_funpay_engine() -> None:
+    global _FUNPAY_ENGINE_CLIENT, _FUNPAY_ENGINE_CLIENT_IDENTITY, _FUNPAY_ENGINE_CLIENT_LOOP
+    client = _FUNPAY_ENGINE_CLIENT
+    _FUNPAY_ENGINE_CLIENT = None
+    _FUNPAY_ENGINE_CLIENT_IDENTITY = None
+    _FUNPAY_ENGINE_CLIENT_LOOP = None
+    _FUNPAY_ENGINE_ORDER_CACHE.clear()
+    await _funpay_engine_close_bot_async(client, force=True)
 
 
 def _funpay_fallback_order_record(

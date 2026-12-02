@@ -6142,6 +6142,7 @@ from services.funpay_manager import (
     configure as configure_funpay_manager,
     run_funpay_io_worker,
     run_funpay_worker,
+    shutdown_funpay_engine,
     funpay_get_balance,
     funpay_get_order_record,
     funpay_raise_all_lots,
@@ -6207,6 +6208,7 @@ async def main():
     asyncio.create_task(checker_loop())
     asyncio.create_task(run_funpay_io_worker())
     asyncio.create_task(run_funpay_worker())
+    dp.shutdown.register(shutdown_funpay_engine)
     print("Бот запущен")
     try:
         await dp.start_polling(bot, allowed_updates=["message"])
