@@ -110,5 +110,76 @@ class BalanceErrorMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("HTTPSConnectionPool", result["error"])
 
 
+class SyncRateLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000.0
+        self.sleeps = []
+        self.old_deadline = manager._FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS
+        self.old_reason = manager._FUNPAY_GLOBAL_COOLDOWN_REASON
+        manager._FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS = 0
+
+        def sleep(delay):
+            self.sleeps.append(delay)
+            self.now += delay
+
+        self.clock = patch.object(manager, "time", SimpleNamespace(
+            monotonic=lambda: self.now, time=lambda: 1900000000, sleep=sleep,
+        ))
+        self.clock.start()
+        self.random = patch.object(manager.random, "uniform", return_value=0)
+        self.random.start()
+
+    def tearDown(self):
+        self.random.stop()
+        self.clock.stop()
+        manager._FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS = self.old_deadline
+        manager._FUNPAY_GLOBAL_COOLDOWN_REASON = self.old_reason
+
+    def rate_limit(self, retry_after=None):
+        error = RuntimeError("nginx HTTP 429 <html>Too Many Requests</html>")
+        error.response = SimpleNamespace(
+            status_code=429, headers={"Retry-After": retry_after} if retry_after else {},
+        )
+        return error
+
+    def test_api_read_waits_full_retry_after(self):
+        read = Mock(side_effect=[self.rate_limit("180"), "balance"])
+        self.assertEqual(manager._funpay_call_with_retry_sync(read), "balance")
+        self.assertEqual(self.sleeps, [180])
+        self.assertEqual(read.call_count, 2)
+
+    def test_api_repeated_429_has_longer_pause_and_clean_error(self):
+        read = Mock(side_effect=self.rate_limit())
+        with self.assertRaises(manager.FunPayRateLimitError) as caught:
+            manager._funpay_call_with_retry_sync(read, delay_seconds=2)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(self.sleeps, [60])
+        self.assertEqual(manager._FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS - self.now, 120)
+        self.assertIn("HTTP 429", str(caught.exception))
+        self.assertNotIn("<html>", str(caught.exception))
+        self.assertNotIn("Доставка", str(caught.exception))
+
+    def test_api_single_attempt_still_sets_cooldown(self):
+        read = Mock(side_effect=self.rate_limit())
+        with self.assertRaises(manager.FunPayRateLimitError):
+            manager._funpay_call_with_retry_sync(read, retries=1)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(manager._FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS, 1060)
+
+    def test_sync_wait_honors_extended_cooldown(self):
+        manager._funpay_set_global_cooldown(60, "first")
+        original_sleep = manager.time.sleep
+
+        def sleep(delay):
+            original_sleep(delay)
+            if self.now == 1060:
+                manager._funpay_set_global_cooldown(30, "extended")
+
+        manager.time.sleep = sleep
+        manager._funpay_wait_for_global_cooldown_sync("test")
+        self.assertEqual(self.sleeps, [60, 30])
+
+
 if __name__ == "__main__":
     unittest.main()

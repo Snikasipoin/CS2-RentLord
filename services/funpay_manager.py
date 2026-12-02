@@ -241,16 +241,12 @@ def _funpay_set_global_cooldown(seconds: float, reason: str) -> None:
 
 
 def _funpay_wait_for_global_cooldown_sync(context: str) -> None:
-    remaining = _FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS - time.monotonic()
-    if remaining <= 0:
-        return
-    logging.info(
-        "FunPay global cooldown active before %s (%s), sleeping %.1fs",
-        context,
-        _FUNPAY_GLOBAL_COOLDOWN_REASON or "unknown",
-        remaining,
-    )
-    time.sleep(remaining)
+    while True:
+        remaining = _FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS - time.monotonic()
+        if remaining <= 0:
+            return
+        logging.info("FunPay cooldown before %s: %.1fs", context, remaining)
+        time.sleep(remaining)
 
 
 async def _funpay_wait_for_global_cooldown_async(context: str) -> None:
@@ -367,7 +363,9 @@ class FunPayRateLimitError(RuntimeError):
     pass
 
 
-def _funpay_note_rate_limit(exc: Exception, context: str, attempt: int = 0) -> FunPayRateLimitError:
+def _funpay_note_rate_limit(
+    exc: Exception, context: str, attempt: int = 0, *, backend: str = "engine",
+) -> FunPayRateLimitError:
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None) or getattr(exc, "headers", None) or {}
     retry_after = headers.get("Retry-After") or headers.get("retry-after")
@@ -382,11 +380,11 @@ def _funpay_note_rate_limit(exc: Exception, context: str, attempt: int = 0) -> F
             except (ValueError, TypeError, OverflowError):
                 server_delay = 0.0
         delay = max(delay, server_delay)
-    _funpay_set_global_cooldown(delay, f"engine:{context}")
+    _funpay_set_global_cooldown(delay, f"{backend}:{context}")
     logging.warning("FunPay rate limit detected: %s; pause %.0fs", context, delay)
     return FunPayRateLimitError(
         f"FunPay временно ограничил запросы (HTTP 429). Пауза около {delay:.0f} сек. "
-        "Доставка сообщения не подтверждена; повторите отправку после паузы."
+        "Операция не завершена; повторите её после паузы."
     )
 
 
@@ -477,15 +475,14 @@ def _funpay_call_with_retry_sync(
                 )
                 time.sleep(wait_seconds)
                 continue
-            if not _funpay_is_rate_limit_error(e) or attempt >= attempt_total - 1:
-                if _funpay_is_rate_limit_error(e):
-                    cooldown_seconds = max(45.0, delay_seconds * (attempt + 1) * 4.0) + random.uniform(5.0, 20.0)
-                    _funpay_set_global_cooldown(cooldown_seconds, f"rate_limit:{getattr(fn, '__name__', 'funpay_call')}")
+            if not _funpay_is_rate_limit_error(e):
                 raise
-            wait_seconds = delay_seconds * (attempt + 1)
-            logging.warning("FunPay rate limit detected, retrying in %.1fs: %s", wait_seconds, _funpay_describe_response_error(e))
-            _funpay_set_global_cooldown(wait_seconds + random.uniform(5.0, 15.0), f"retry:{getattr(fn, '__name__', 'funpay_call')}")
-            time.sleep(wait_seconds)
+            error = _funpay_note_rate_limit(
+                e, getattr(fn, "__name__", "funpay_call"), attempt, backend="api",
+            )
+            if attempt >= attempt_total - 1:
+                raise error from e
+            # The next iteration waits on the same cooldown used by the engine.
     if last_error is not None:
         raise last_error
     raise RuntimeError("FunPay retry helper failed unexpectedly")
