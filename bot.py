@@ -118,14 +118,20 @@ def _normalize_fernet_key(key: str) -> bytes:
     if rem:
         k = k + ("=" * (4 - rem))
 
-    return k.encode()
+    # Older cryptography versions accepted non-canonical Base64 (extra padding).
+    # Re-encode the same 32 bytes so newer versions receive a canonical key.
+    decoded_key = base64.urlsafe_b64decode(k.encode())
+    if len(decoded_key) != 32:
+        raise ValueError("Fernet key must decode to exactly 32 bytes")
+    return base64.urlsafe_b64encode(decoded_key)
 
 try:
     cipher = Fernet(_normalize_fernet_key(ENCRYPTION_KEY))
 except Exception as e:
     raise SystemExit(
         "❌ ENCRYPTION_KEY не является корректным Fernet-ключом. "
-        "Проверьте переменную окружения/файл .env (ключ Fernet.generate_key())."
+        "Проверьте переменную окружения/файл .env. "
+        "Для существующей базы нужен прежний ключ; не генерируйте новый."
     ) from e
 
 def encrypt(text: str | None) -> str | None:
