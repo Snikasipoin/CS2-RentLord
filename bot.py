@@ -5712,10 +5712,12 @@ async def rent_enter_order(message: types.Message, state: FSMContext):
             f"Steam пароль: {s_pw}",
         ]
         order_info = {"is_faceit": False}
+        order_lookup_error = None
         if order_id:
             try:
-                order_info = await asyncio.to_thread(_funpay_find_order_record_sync, order_id)
+                order_info = await funpay_get_order_record(order_id)
             except Exception as e:
+                order_lookup_error = str(e)
                 logging.error(f"funpay order lookup error: {e}")
         order_found = bool(
             order_info.get("buyer_username")
@@ -5749,7 +5751,13 @@ async def rent_enter_order(message: types.Message, state: FSMContext):
             reply_markup=copy_buffer_kb("\n".join(buyer_copy_lines), "Скопировать в буфер")
         )
 
-        if order_id:
+        if order_id and order_lookup_error:
+            await message.answer(
+                f"⚠️ Стартовые данные не отправлены в FunPay: {order_lookup_error}",
+                reply_markup=main_menu,
+            )
+
+        if order_id and not order_lookup_error:
             account_snapshot = get_account_by_id(aid)
             fallback_chat_id = account_snapshot[45] if account_snapshot and len(account_snapshot) > 45 else None
             fallback_buyer_username = account_snapshot[44] if account_snapshot and len(account_snapshot) > 44 else None
@@ -6135,6 +6143,7 @@ from services.funpay_manager import (
     run_funpay_io_worker,
     run_funpay_worker,
     funpay_get_balance,
+    funpay_get_order_record,
     funpay_raise_all_lots,
     funpay_toggle_auto_raise,
     get_funpay_next_auto_raise_in,

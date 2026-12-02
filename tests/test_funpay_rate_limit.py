@@ -206,6 +206,53 @@ class FunPayRateLimitTests(unittest.IsolatedAsyncioTestCase):
         legacy.assert_not_called()
         close.assert_awaited_once_with(bot)
 
+    async def test_rental_prefetch_and_send_share_one_engine_lookup(self):
+        order = SimpleNamespace(
+            id="TEST1234", description="CS2 FACEIT", chat_id=123,
+            buyer_username="buyer", status="PAID", price=10,
+        )
+        bot = SimpleNamespace(get_order_page=AsyncMock(return_value=order))
+        with (
+            patch.object(manager, "_funpay_engine_backend_enabled", return_value=True),
+            patch.object(manager, "_funpay_engine_build_bot_async", return_value=bot),
+            patch.object(manager, "_funpay_engine_send_message_async") as send,
+            patch.object(manager, "_funpay_engine_close_bot_async"),
+            patch.object(manager, "_funpay_submit_io_job") as legacy,
+        ):
+            record = await manager.funpay_get_order_record("TEST1234")
+            result = await manager.funpay_send_initial_order_message("TEST1234", "test-login", "test-password")
+        self.assertTrue(record["is_faceit"])
+        self.assertTrue(result["success"])
+        self.assertEqual(bot.get_order_page.await_count, 1)
+        send.assert_awaited_once()
+        legacy.assert_not_called()
+
+    async def test_background_worker_defers_requests_during_cooldown(self):
+        manager._funpay_set_global_cooldown(120, "test")
+        with (
+            patch.object(manager.asyncio, "sleep", side_effect=asyncio.CancelledError()),
+            patch.object(manager.asyncio, "to_thread") as thread,
+            patch.object(manager, "funpay_raise_all_lots") as raise_lots,
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await manager.run_funpay_worker()
+        thread.assert_not_called()
+        raise_lots.assert_not_called()
+
+    async def test_balance_waits_for_shared_cooldown(self):
+        manager._funpay_set_global_cooldown(120, "test")
+
+        async def submit(*args):
+            self.assertGreaterEqual(self.now, 1120)
+            return {"balance": "test"}
+
+        with (
+            patch.object(manager, "resolve_funpay_user_agent", return_value="test-agent"),
+            patch.object(manager, "_funpay_submit_io_job", side_effect=submit),
+        ):
+            result = await manager.funpay_get_balance()
+        self.assertEqual(result["balance"], "test")
+
 
 if __name__ == "__main__":
     unittest.main()

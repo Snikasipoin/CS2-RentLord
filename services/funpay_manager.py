@@ -15,6 +15,14 @@ from email.utils import parsedate_to_datetime
 from functools import wraps
 from typing import Any, Callable
 
+_FUNPAY_NETWORK_ERRORS = (TimeoutError, ConnectionError)
+try:
+    from requests.exceptions import ConnectionError as RequestsConnectionError
+    from requests.exceptions import Timeout as RequestsTimeout
+    _FUNPAY_NETWORK_ERRORS += (RequestsConnectionError, RequestsTimeout)
+except ImportError:
+    pass
+
 try:
     from FunPayAPI import Account as FunPayAccount
     from FunPayAPI import Runner as FunPayRunner
@@ -334,7 +342,7 @@ def _funpay_build_loaded_account_sync(golden_key: str, user_agent: str | None = 
 
         acc = _funpay_build_account_sync(golden_key, user_agent)
         if hasattr(acc, "get"):
-            _funpay_call_with_retry_sync(acc.get, retries=2, delay_seconds=2.0)
+            _funpay_call_with_retry_sync(acc.get, retries=2, delay_seconds=2.0, retry_network=True)
 
         with _FUNPAY_ACCOUNT_CACHE_LOCK:
             _FUNPAY_ACCOUNT_CACHE[cache_key] = (time.monotonic(), acc)
@@ -349,6 +357,10 @@ def _funpay_is_rate_limit_error(exc: Exception) -> bool:
                 return True
     text = str(exc)
     return "429" in text or "Too Many Requests" in text
+
+
+def _funpay_is_network_error(exc: Exception) -> bool:
+    return isinstance(exc, _FUNPAY_NETWORK_ERRORS)
 
 
 class FunPayRateLimitError(RuntimeError):
@@ -443,7 +455,10 @@ def _funpay_describe_response_error(exc: Exception) -> str:
     return " | ".join(parts)
 
 
-def _funpay_call_with_retry_sync(fn: Callable, *args, retries: int = 2, delay_seconds: float = 1.5, **kwargs):
+def _funpay_call_with_retry_sync(
+    fn: Callable, *args, retries: int = 2, delay_seconds: float = 1.5,
+    retry_network: bool = False, **kwargs,
+):
     last_error: Exception | None = None
     attempt_total = max(1, int(retries))
     for attempt in range(attempt_total):
@@ -452,6 +467,16 @@ def _funpay_call_with_retry_sync(fn: Callable, *args, retries: int = 2, delay_se
             return fn(*args, **kwargs)
         except Exception as e:
             last_error = e
+            if retry_network and _funpay_is_network_error(e):
+                if attempt >= attempt_total - 1:
+                    raise
+                wait_seconds = delay_seconds * (attempt + 1)
+                logging.warning(
+                    "FunPay read connection failed (%s); retry %d/%d in %.1fs",
+                    type(e).__name__, attempt + 2, attempt_total, wait_seconds,
+                )
+                time.sleep(wait_seconds)
+                continue
             if not _funpay_is_rate_limit_error(e) or attempt >= attempt_total - 1:
                 if _funpay_is_rate_limit_error(e):
                     cooldown_seconds = max(45.0, delay_seconds * (attempt + 1) * 4.0) + random.uniform(5.0, 20.0)
@@ -1861,7 +1886,9 @@ def _funpay_collect_balance_lot_candidates(acc, limit: int = 12) -> list[int]:
 
     try:
         subcats_map = acc.get_sorted_subcategories() or {}
-    except Exception:
+    except Exception as e:
+        if _funpay_is_network_error(e) or _funpay_is_rate_limit_error(e):
+            raise
         return candidates
 
     preferred_type = None
@@ -1883,7 +1910,9 @@ def _funpay_collect_balance_lot_candidates(acc, limit: int = 12) -> list[int]:
         for subcat_id in subcats.keys():
             try:
                 lots = acc.get_subcategory_public_lots(subcat_type, int(subcat_id)) or []
-            except Exception:
+            except Exception as e:
+                if _funpay_is_network_error(e) or _funpay_is_rate_limit_error(e):
+                    raise
                 continue
 
             for lot in lots:
@@ -1911,8 +1940,10 @@ def _funpay_fetch_balance_sync(golden_key: str, user_agent: str | None = None) -
     fallback_lot_id = None
 
     try:
-        balance = acc.get_balance()
+        balance = _funpay_call_with_retry_sync(acc.get_balance, retry_network=True)
     except Exception as primary_error:
+        if _funpay_is_network_error(primary_error) or _funpay_is_rate_limit_error(primary_error):
+            raise
         candidates = _funpay_collect_balance_lot_candidates(acc)
         if not candidates:
             raise RuntimeError(
@@ -1925,11 +1956,13 @@ def _funpay_fetch_balance_sync(golden_key: str, user_agent: str | None = None) -
         balance = None
         for lot_id in candidates:
             try:
-                balance = acc.get_balance(lot_id=lot_id)
+                balance = _funpay_call_with_retry_sync(acc.get_balance, lot_id=lot_id, retry_network=True)
                 fallback_used = True
                 fallback_lot_id = lot_id
                 break
             except Exception as e:
+                if _funpay_is_network_error(e) or _funpay_is_rate_limit_error(e):
+                    raise
                 last_error = e
 
         if balance is None:
@@ -2020,8 +2053,13 @@ async def funpay_get_balance() -> dict:
 
     user_agent = resolve_funpay_user_agent()
     try:
-        return await _funpay_submit_io_job("funpay_get_balance", _funpay_fetch_balance_sync, golden_key, user_agent)
+        async with _funpay_operation_guard("funpay_get_balance"):
+            return await _funpay_submit_io_job("funpay_get_balance", _funpay_fetch_balance_sync, golden_key, user_agent)
     except Exception as e:
+        if _funpay_is_network_error(e):
+            return {"error": "Не удалось установить соединение с FunPay или дождаться ответа. "
+                    "Повторите проверку баланса позже. Если ошибка сохраняется, "
+                    "нужно проверить доступ к funpay.com с хостинга."}
         return {"error": str(e)}
 
 
@@ -2033,16 +2071,17 @@ async def funpay_raise_all_lots() -> dict:
 
     user_agent = resolve_funpay_user_agent()
     try:
-        result = await _funpay_submit_io_job(
-            "funpay_raise_all_lots",
-            _funpay_raise_all_lots_sync,
-            golden_key,
-            user_agent,
-            _FUNPAY_AUTO_RAISE_MAX_CATEGORIES_PER_RUN,
-            _FUNPAY_AUTO_RAISE_ROTATION_OFFSET,
-            _FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MIN_SECONDS,
-            _FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MAX_SECONDS,
-        )
+        async with _funpay_operation_guard("funpay_raise_all_lots"):
+            result = await _funpay_submit_io_job(
+                "funpay_raise_all_lots",
+                _funpay_raise_all_lots_sync,
+                golden_key,
+                user_agent,
+                _FUNPAY_AUTO_RAISE_MAX_CATEGORIES_PER_RUN,
+                _FUNPAY_AUTO_RAISE_ROTATION_OFFSET,
+                _FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MIN_SECONDS,
+                _FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MAX_SECONDS,
+            )
         total_categories = int(result.get("total_categories") or 0)
         selected_categories = int(result.get("selected_categories") or 0)
         if total_categories > 0 and selected_categories > 0:
@@ -2131,6 +2170,15 @@ async def _funpay_handle_chat_message(chat_id: int | None, author_id: int | None
         _ctx().conn.commit()
     except Exception as e:
         logging.error("funpay code send error: %s", _funpay_describe_response_error(e))
+
+
+async def funpay_get_order_record(order_id: str, user_agent: str | None = None) -> dict:
+    async with _funpay_operation_guard("funpay_get_order_record"):
+        if _funpay_engine_backend_enabled():
+            return await _funpay_engine_resolve_order_record_async(order_id, user_agent)
+        return await _funpay_submit_io_job(
+            "funpay_get_order_record", _funpay_find_order_record_sync, order_id, user_agent,
+        )
 
 
 async def funpay_send_chat_message(chat_id: int | str, message_text: str, user_agent: str | None = None) -> None:
@@ -2534,18 +2582,23 @@ async def run_funpay_worker() -> None:
         try:
             golden_key = resolve_funpay_golden_key()
             if golden_key:
+                # Defer maintenance while FunPay has asked this process to wait.
+                if time.monotonic() < _FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS:
+                    await asyncio.sleep(10)
+                    continue
                 now_ts = asyncio.get_running_loop().time()
                 if _FUNPAY_SESSION_REFRESH_NEXT_RUN_TS <= 0:
                     _schedule_next_funpay_session_refresh(now_ts, "warmup")
                 if now_ts >= _FUNPAY_SESSION_REFRESH_NEXT_RUN_TS:
                     user_agent = resolve_funpay_user_agent()
                     try:
-                        await asyncio.to_thread(
-                            _funpay_build_loaded_account_sync,
-                            golden_key,
-                            user_agent,
-                            True,
-                        )
+                        async with _funpay_operation_guard("session_refresh"):
+                            await asyncio.to_thread(
+                                _funpay_build_loaded_account_sync,
+                                golden_key,
+                                user_agent,
+                                True,
+                            )
                         logging.info("FunPay session refreshed")
                         _schedule_next_funpay_session_refresh(now_ts, "normal")
                     except Exception as e:
