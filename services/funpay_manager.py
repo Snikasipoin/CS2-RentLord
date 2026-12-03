@@ -15,6 +15,8 @@ from email.utils import parsedate_to_datetime
 from functools import wraps
 from typing import Any, Callable
 
+from services import funpay_checks as checks
+
 _FUNPAY_NETWORK_ERRORS = (TimeoutError, ConnectionError)
 try:
     from requests.exceptions import ConnectionError as RequestsConnectionError
@@ -109,6 +111,8 @@ _FUNPAY_BACKEND_MODE = (os.getenv("FUNPAY_BACKEND") or "auto").strip().lower()
 _FUNPAY_ENGINE_CLIENT: Any = None
 _FUNPAY_ENGINE_CLIENT_IDENTITY: tuple[str, str] | None = None
 _FUNPAY_ENGINE_CLIENT_LOOP: asyncio.AbstractEventLoop | None = None
+_DIAGNOSTICS_ACTIVE = False
+_DIAGNOSTICS_NEXT_TS = 0.0
 
 
 def configure(runtime: FunPayRuntime) -> None:
@@ -1800,42 +1804,113 @@ class _BalanceView:
     available_eur: float
 
 
-async def _engine_balance(bot) -> dict:
+async def _engine_detailed_balance(bot) -> dict:
     # This SDK exposes both total and withdrawable amounts on a public offer.
     lot = os.getenv("FUNPAY_BALANCE_LOT_ID") or "18853876"
     if not re.fullmatch(r"[1-9][0-9]*", lot):
-        raise ValueError("FUNPAY_BALANCE_LOT_ID должен быть положительным числом.")
-    try:
-        page = await _funpay_engine_read_async(bot.get_offer_page, int(lot), retry_on_rate_limit=False)
-        b = page.user_balance
-        balance = _BalanceView(b.total_rub, b.withdrawable_rub, b.total_usd,
-                               b.withdrawable_usd, b.total_eur, b.withdrawable_eur)
-    except FunPayRateLimitError:
-        raise
-    except Exception as exc:
-        raise RuntimeError(f"Не удалось прочитать баланс ({_engine_error_label(exc)}). "
-                           "Проверьте доступность публичного лота FUNPAY_BALANCE_LOT_ID.") from None
+        raise checks.CheckError("FUNPAY_BALANCE_LOT_ID должен быть положительным числом.")
+    page = await bot.get_offer_page(int(lot))
+    b = page.user_balance
+    balance = _BalanceView(b.total_rub, b.withdrawable_rub, b.total_usd,
+                           b.withdrawable_usd, b.total_eur, b.withdrawable_eur)
     return {"username": bot.username, "id": bot.userid, "balance": balance}
 
 
-async def funpay_get_balance() -> dict:
+async def funpay_get_balance(*, detailed: bool = False) -> dict:
     golden_key = resolve_funpay_golden_key()
     if not golden_key:
         return {"error": "FunPay golden key не задан"}
 
     user_agent = resolve_funpay_user_agent()
+    stage = "Подключение"
     try:
         engine = _funpay_engine_backend_enabled()
         async with _funpay_operation_guard("funpay_get_balance", wait_for_cooldown=not engine):
             if engine:
-                return await _engine_balance(await _funpay_engine_build_bot_async(user_agent))
+                if not checks.valid_agent(user_agent):
+                    raise checks.CheckError("User-Agent должен быть одной строкой без управляющих символов.")
+                bot = await _funpay_engine_build_bot_async(user_agent)
+                # Bot.make_request in 0.7.1 would refresh here anyway. Attribute
+                # a cold/stale session timeout to the home page, not to the wallet.
+                if not bot.initialized or time.time() - bot.session_updated_at >= 1200:
+                    stage = "Авторизация (главная страница)"
+                    await _funpay_engine_read_async(checks.session, bot, retry_on_rate_limit=False)
+                if detailed:
+                    stage = "Подробный баланс (публичный лот)"
+                    return await _funpay_engine_read_async(_engine_detailed_balance, bot, retry_on_rate_limit=False)
+                stage = "Кошелёк (/account/balance)"
+                amounts = await _funpay_engine_read_async(checks.wallet, bot, retry_on_rate_limit=False)
+                return {"username": bot.username, "wallet": amounts}
             return await _funpay_submit_io_job("funpay_get_balance", _funpay_fetch_balance_sync, golden_key, user_agent)
+    except FunPayRateLimitError as e:
+        return {"error": str(e)}
     except Exception as e:
+        if _funpay_engine_backend_enabled():
+            return {"error": f"{stage}: {checks.explain(e)}"}
         if _funpay_is_network_error(e):
             return {"error": "Не удалось установить соединение с FunPay или дождаться ответа. "
                     "Повторите проверку баланса позже. Если ошибка сохраняется, "
                     "нужно проверить доступ к funpay.com с хостинга."}
         return {"error": str(e)}
+
+
+async def _detailed_balance_status(bot):
+    await _engine_detailed_balance(bot)
+    return "получены суммы всего и доступно"
+
+
+async def funpay_connection_diagnostics() -> str:
+    global _DIAGNOSTICS_ACTIVE, _DIAGNOSTICS_NEXT_TS
+    lines = ["Диагностика связи FunPay", f"Клиент: {funpay_backend_label()}"]
+    key, agent = resolve_funpay_golden_key(), resolve_funpay_user_agent()
+    lines.append("Golden Key: " + ("задан" if key else "не задан"))
+    lines.append("User-Agent: " + ("из настроек бота" if agent else "стандартный клиента"))
+    if not checks.valid_agent(agent):
+        return "\n".join(lines + ["Ошибка формата User-Agent: нужна одна строка без управляющих символов. Запросов не было."])
+    if not key or not _funpay_engine_backend_enabled() or FunPayEngineBot is None:
+        return "\n".join(lines + ["Для сетевых проверок нужны Golden Key и доступный FunPayBotEngine. Запросов не было."])
+    now = time.monotonic()
+    if _DIAGNOSTICS_ACTIVE:
+        return "Диагностика FunPay уже выполняется. Дождитесь отчёта."
+    if _FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS > now:
+        return "\n".join(lines + [f"Пауза FunPay (HTTP 429), ещё {int(_FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS - now) + 1} сек. Запросов не было."])
+    if _DIAGNOSTICS_NEXT_TS > now or get_funpay_op_lock().locked():
+        return "\n".join(lines + ["Проверка недавно запускалась или FunPay занят. Повторите через минуту. Запросов не было."])
+
+    _DIAGNOSTICS_ACTIVE = True
+    _DIAGNOSTICS_NEXT_TS = now + 60
+    steps = (("Авторизация", checks.session), ("Кошелёк", checks.wallet_status),
+             ("Заказы и чаты (runner)", checks.runner_status), ("Профиль и лоты", checks.profile_status),
+             ("Подробный баланс (лот)", _detailed_balance_status))
+    stop = False
+    try:
+        for label, probe in steps:
+            if stop:
+                lines.append(f"{label}: пропущено")
+                continue
+            try:
+                # Release between probes so deliveries do not queue behind the entire report.
+                async with _funpay_operation_guard("diagnostics", wait_for_cooldown=False):
+                    if (resolve_funpay_golden_key(), resolve_funpay_user_agent()) != (key, agent):
+                        stop = True
+                        raise checks.CheckError("настройки изменились во время проверки.")
+                    bot = await _funpay_engine_build_bot_async(agent)
+                    start = time.monotonic()
+                    async with asyncio.timeout(15):
+                        detail = await _funpay_engine_read_async(probe, bot, retry_on_rate_limit=False)
+                    lines.append(f"{label}: OK ({time.monotonic() - start:.1f} с), {detail}")
+            except FunPayRateLimitError as exc:
+                lines.append(f"{label}: {exc}")
+                stop = True
+            except Exception as exc:
+                lines.append(f"{label}: ошибка, {checks.explain(exc)}")
+                stop = (stop or probe is checks.session or checks.connectivity_failure(exc)
+                        or getattr(exc, "status", None) in (401, 403))
+    finally:
+        _DIAGNOSTICS_ACTIVE = False
+    lines.append("Отправка данных и кодов, доставка напоминаний и подъём лотов не выполнялись. "
+                 "Для отдельной проверки отправки в тестовый заказ: /check_funpay НОМЕР НИК.")
+    return "\n".join(lines)
 
 
 async def _engine_raise_lots(bot) -> dict:

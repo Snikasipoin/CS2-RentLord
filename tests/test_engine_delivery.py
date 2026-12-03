@@ -39,6 +39,7 @@ class EngineDeliveryTests(unittest.IsolatedAsyncioTestCase):
             "_CTX": runtime, "_FUNPAY_BACKEND_MODE": "engine", "_FUNPAY_ENGINE_ORDER_CACHE": {},
             "_FUNPAY_MIN_SEND_INTERVAL_SECONDS": 0, "_FUNPAY_LAST_SEND_TS": 0,
             "_FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS": 0, "_FUNPAY_GLOBAL_COOLDOWN_REASON": "",
+            "_DIAGNOSTICS_ACTIVE": False, "_DIAGNOSTICS_NEXT_TS": 0,
             "_FUNPAY_ENGINE_CLIENT": None, "_FUNPAY_ENGINE_CLIENT_LOOP": None,
             "_FUNPAY_ENGINE_CLIENT_IDENTITY": None,
         }.items():
@@ -72,6 +73,9 @@ class EngineDeliveryTests(unittest.IsolatedAsyncioTestCase):
             raw = json.dumps(packet)
         elif method.url == "orders/TEST1234/":
             raw = self.page
+        elif method.url == "account/balance":
+            raw = self.page.replace("</body>", '<span class="balances-value">0 ₽</span>'
+                                    '<span class="balances-value">12.50 $</span></body>')
         else:
             self.fail(f"Unexpected request to {method.url}")
         result = await method.to_obj(NS(raw_response=raw, executed_as=bot, headers={}))
@@ -168,7 +172,7 @@ class EngineDeliveryTests(unittest.IsolatedAsyncioTestCase):
         balance = NS(total_rub=11, withdrawable_rub=1, total_usd=22, withdrawable_usd=2,
                      total_eur=33, withdrawable_eur=3)
         with patch.object(self.bot, "get_offer_page", return_value=NS(user_balance=balance)) as offer:
-            result = await manager.funpay_get_balance()
+            result = await manager.funpay_get_balance(detailed=True)
         self.assertEqual(tuple(vars(result["balance"]).values()), (11, 1, 22, 2, 33, 3))
         offer.assert_awaited_once()
         self.legacy.assert_not_called()
@@ -176,12 +180,74 @@ class EngineDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_balance_429_does_not_repeat_or_enqueue_another_press(self):
         error = RuntimeError("HTTP 429")
         error.status = 429
-        with patch.object(self.bot, "get_offer_page", side_effect=error) as offer:
+        with patch.object(self.bot, "get_transactions_page", side_effect=error) as wallet:
             for _ in range(2):
                 result = await manager.funpay_get_balance()
                 self.assertIn("429", result["error"])
-            offer.assert_awaited_once()
+            wallet.assert_awaited_once()
         self.legacy.assert_not_called()
+
+    async def test_real_wallet_parser_no_offer_or_rental(self):
+        result = await manager.funpay_get_balance()
+        self.assertEqual(result.get("wallet"), {"RUB": 0, "USD": 12.5}, result)
+        self.assertEqual(self.calls, [("GET", "account/balance")])
+
+    async def test_wallet_timeout_without_suggesting_a_new_lot(self):
+        with patch.object(self.bot, "get_transactions_page", side_effect=TimeoutError("secret")):
+            result = await manager.funpay_get_balance()
+        self.assertIn("/account/balance", result["error"])
+        self.assertIn("таймаут", result["error"])
+        self.assertNotIn("FUNPAY_BALANCE_LOT_ID", result["error"])
+        self.assertNotIn("secret", result["error"])
+
+    async def test_cold_session_timeout_is_not_reported_as_wallet_timeout(self):
+        self.bot._session_updated_at = 0
+        with patch.object(self.bot, "update", side_effect=TimeoutError()), patch.object(self.bot, "get_transactions_page") as wallet:
+            result = await manager.funpay_get_balance()
+        wallet.assert_not_called()
+        self.assertIn("главная страница", result["error"])
+
+    async def test_diagnostics_without_sales_and_no_mutations(self):
+        counters = NS(orders_counters=NS(data=NS(sales=0)), chat_counter=NS(data=NS(counter=0)))
+        b = NS(**{field: 0 for suffix in ("rub", "usd", "eur")
+                  for field in (f"total_{suffix}", f"withdrawable_{suffix}")})
+        with (patch.object(self.bot, "update"), patch.object(self.bot, "runner_request", return_value=counters) as runner,
+              patch.object(self.bot, "get_profile_page", return_value=NS(user_id=8, offers=None)),
+              patch.object(self.bot, "get_offer_page", return_value=NS(user_balance=b)),
+              patch.object(self.bot, "send_message") as send, patch.object(self.bot, "raise_offers") as raise_offers):
+            report = await manager.funpay_connection_diagnostics()
+            again = await manager.funpay_connection_diagnostics()
+        self.assertEqual(report.count(": OK"), 5, report)
+        self.assertIn("продаж: 0", report)
+        self.assertIn("не выполнялись", report)
+        self.assertNotIn("offline-test", report)
+        self.assertIn("Запросов не было", again)
+        self.assertEqual([o.type for o in runner.await_args.kwargs["objects_to_request"]], ["orders_counters", "chat_counter"])
+        send.assert_not_awaited()
+        raise_offers.assert_not_awaited()
+
+    async def test_diagnostics_stops_after_timeout_or_rate_limit(self):
+        limited = RuntimeError("sensitive")
+        limited.status = 429
+        for error in (TimeoutError("sensitive"), limited):
+            with (patch.object(self.bot, "update", side_effect=error) as update,
+                  patch.object(manager, "_DIAGNOSTICS_NEXT_TS", 0)):
+                report = await manager.funpay_connection_diagnostics()
+                update.assert_awaited_once()
+                self.assertEqual(report.count("пропущено"), 4)
+                self.assertNotIn("sensitive", report)
+                self.assertFalse(manager._DIAGNOSTICS_ACTIVE)
+        self.assertGreater(manager._FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS, time.monotonic())
+        self.assertEqual(self.calls, [])
+
+    async def test_no_network_for_missing_key_or_malformed_agent(self):
+        with patch.object(manager, "resolve_funpay_golden_key", return_value=""):
+            self.assertIn("не задан", await manager.funpay_connection_diagnostics())
+        with patch.object(manager, "resolve_funpay_user_agent", return_value="bad\r\nsecret"):
+            report = await manager.funpay_connection_diagnostics()
+            self.assertIn("формата User-Agent", report)
+            self.assertNotIn("secret", report)
+        self.assertEqual(self.calls, [])
 
     async def test_worker_does_not_warm_unused_legacy_session(self):
         with (patch.object(manager, "_FUNPAY_SESSION_REFRESH_NEXT_RUN_TS", 1),

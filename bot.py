@@ -17,6 +17,8 @@ import random
 import threading
 from zoneinfo import ZoneInfo
 
+from services.funpay_checks import valid_agent
+
 import aiohttp
 from dotenv import load_dotenv, dotenv_values
 from cryptography.fernet import Fernet, InvalidToken
@@ -3858,7 +3860,8 @@ def funpay_settings_kb() -> ReplyKeyboardMarkup:
 
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="Баланс FunPay")],
+            [KeyboardButton(text="Баланс FunPay"), KeyboardButton(text="Подробный баланс")],
+            [KeyboardButton(text="Диагностика связи")],
             [KeyboardButton(text=f"Автоподъём: {auto_status}")],
             [KeyboardButton(text=f"{key_status.title()} Golden Key"), KeyboardButton(text=f"{ua_status.title()} User-Agent")],
             [KeyboardButton(text="Назад")],
@@ -5214,6 +5217,8 @@ async def funpay_wait_user_agent(message: types.Message, state: FSMContext):
 
     if not value:
         return await message.answer("User-Agent не может быть пустым.", reply_markup=cancel_kb)
+    if not valid_agent(value):
+        return await message.answer("User-Agent должен быть одной строкой без управляющих символов.", reply_markup=cancel_kb)
 
     set_funpay_user_agent(value)
     if return_state == "data":
@@ -5484,16 +5489,31 @@ async def funpay_menu_actions(message: types.Message, state: FSMContext):
         await state.clear()
         return await message.answer("Возврат в меню.", reply_markup=main_menu)
 
-    if txt in {"баланс funpay", "баланс"}:
-        result = await funpay_get_balance()
+    if txt == "диагностика связи":
+        if not message.from_user or message.from_user.id not in ADMIN_IDS or message.chat.type != "private":
+            return
+        await message.answer("Проверяю связь с FunPay. Аренда не нужна; покупателям ничего не отправится.")
+        report = await funpay_connection_diagnostics()
+        return await message.answer(report, reply_markup=funpay_settings_kb())
+
+    if txt in {"баланс funpay", "баланс", "подробный баланс"}:
+        result = await funpay_get_balance(detailed=txt == "подробный баланс")
         if result.get("error"):
             return await message.answer(
                 f"Не удалось получить баланс FunPay: {result['error']}",
                 reply_markup=funpay_settings_kb()
             )
 
-        balance = result["balance"]
         username = result.get("username") or "-"
+        if "wallet" in result:
+            amounts = result["wallet"]
+            lines = [f"Кошелёк FunPay: {username}"]
+            for currency in ("RUB", "USD", "EUR"):
+                amount = amounts.get(currency)
+                lines.append(f"{currency}: {amount:.2f}" if amount is not None else f"{currency}: не указано")
+            return await message.answer("\n".join(lines), reply_markup=funpay_settings_kb())
+
+        balance = result["balance"]
         text = (
             f"FunPay аккаунт: {username}\n"
             f"RUB: всего {balance.total_rub:.2f}, доступно {balance.available_rub:.2f}\n"
@@ -6155,6 +6175,7 @@ from services.funpay_manager import (
     funpay_probe_order_chat,
     shutdown_funpay_engine,
     funpay_get_balance,
+    funpay_connection_diagnostics,
     funpay_get_order_record,
     funpay_raise_all_lots,
     funpay_toggle_auto_raise,
