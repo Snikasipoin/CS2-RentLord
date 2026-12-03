@@ -16,6 +16,14 @@ class RateLimit(Exception):
         self.headers = {"Retry-After": retry_after} if retry_after else {}
 
 
+def sample_order():
+    return SimpleNamespace(
+        order_id="TEST1234", short_description="CS2 FACEIT",
+        chat=SimpleNamespace(id=123, interlocutor=SimpleNamespace(username="buyer")),
+        order_status=SimpleNamespace(name="PAID"), order_total=SimpleNamespace(value=10),
+    )
+
+
 class FunPayRateLimitTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.now = 1000.0
@@ -124,16 +132,13 @@ class FunPayRateLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.now, 1090)
 
     async def test_successful_order_is_cached_without_session_bound_object(self):
-        order = SimpleNamespace(
-            id="TEST1234", description="CS2 FACEIT", chat_id=123,
-            buyer_username="buyer", status="PAID", price=10,
-        )
+        order = sample_order()
         bot = SimpleNamespace(get_order_page=AsyncMock(return_value=order))
         first = await manager._funpay_engine_resolve_order_record_async("TEST1234", bot=bot)
         second = await manager._funpay_engine_resolve_order_record_async("test1234", bot=bot)
         self.assertEqual(first["chat_id"], second["chat_id"])
         self.assertTrue(second["is_faceit"])
-        self.assertIsNone(second["chat_target"])
+        self.assertNotIn("chat_target", second)
         self.assertEqual(bot.get_order_page.await_count, 1)
         self.now += manager._FUNPAY_ORDER_CACHE_TTL_SECONDS + 1
         await manager._funpay_engine_resolve_order_record_async("TEST1234", bot=bot)
@@ -141,18 +146,17 @@ class FunPayRateLimitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_send_429_does_not_try_another_send_method(self):
         bot = SimpleNamespace(send_message=AsyncMock(side_effect=RateLimit()), send=AsyncMock())
-        with patch.object(manager, "_funpay_engine_resolve_chat_target_async", return_value=None):
-            with self.assertRaises(manager.FunPayRateLimitError):
-                await manager._funpay_engine_send_message_async(bot, 123, "test", context="test")
+        with self.assertRaises(manager.FunPayRateLimitError):
+            await manager._funpay_engine_send_message_async(bot, 123, "test", context="test")
         self.assertEqual(bot.send_message.await_count, 1)
         bot.send.assert_not_called()
 
-    async def test_read_before_send_fails_without_retrying_expiring_code(self):
-        bot = SimpleNamespace(get_chat_page=AsyncMock(side_effect=RateLimit()), send_message=AsyncMock())
-        with self.assertRaises(manager.FunPayRateLimitError):
-            await manager._funpay_engine_send_message_async(bot, 123, "code", context="code")
-        self.assertEqual(bot.get_chat_page.await_count, 1)
-        bot.send_message.assert_not_called()
+    async def test_known_chat_is_not_read_before_sending(self):
+        receipt = SimpleNamespace(id=1, chat_id=123, text="code")
+        bot = SimpleNamespace(get_chat_page=AsyncMock(), send_message=AsyncMock(return_value=receipt))
+        await manager._funpay_engine_send_message_async(bot, 123, "code", context="code")
+        bot.get_chat_page.assert_not_called()
+        bot.send_message.assert_awaited_once_with(123, text="code")
 
     async def test_chat_429_never_falls_back_to_legacy_api_and_closes_bot(self):
         bot = object()
@@ -169,10 +173,7 @@ class FunPayRateLimitTests(unittest.IsolatedAsyncioTestCase):
             legacy.assert_not_called()
 
     async def test_initial_data_is_sent_once_after_lookup_recovers(self):
-        order = SimpleNamespace(
-            id="TEST1234", description="CS2 FACEIT", chat_id=123,
-            buyer_username="buyer", status="PAID", price=10,
-        )
+        order = sample_order()
         bot = SimpleNamespace(get_order_page=AsyncMock(side_effect=[RateLimit(), order]))
         with (
             patch.object(manager, "_funpay_engine_backend_enabled", return_value=True),
@@ -207,10 +208,7 @@ class FunPayRateLimitTests(unittest.IsolatedAsyncioTestCase):
         close.assert_awaited_once_with(bot)
 
     async def test_rental_prefetch_and_send_share_one_engine_lookup(self):
-        order = SimpleNamespace(
-            id="TEST1234", description="CS2 FACEIT", chat_id=123,
-            buyer_username="buyer", status="PAID", price=10,
-        )
+        order = sample_order()
         bot = SimpleNamespace(get_order_page=AsyncMock(return_value=order))
         with (
             patch.object(manager, "_funpay_engine_backend_enabled", return_value=True),
@@ -248,6 +246,7 @@ class FunPayRateLimitTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(manager, "resolve_funpay_user_agent", return_value="test-agent"),
+            patch.object(manager, "_FUNPAY_BACKEND_MODE", "legacy"),
             patch.object(manager, "_funpay_submit_io_job", side_effect=submit),
         ):
             result = await manager.funpay_get_balance()

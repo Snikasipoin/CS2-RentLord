@@ -102,6 +102,7 @@ class BalanceErrorMessageTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(manager, "resolve_funpay_golden_key", return_value="test-key"),
             patch.object(manager, "resolve_funpay_user_agent", return_value="test-agent"),
+            patch.object(manager, "_FUNPAY_BACKEND_MODE", "legacy"),
             patch.object(manager, "get_funpay_op_lock", return_value=asyncio.Lock()),
             patch.object(manager, "_funpay_submit_io_job", new=AsyncMock(side_effect=ConnectTimeout())),
         ):

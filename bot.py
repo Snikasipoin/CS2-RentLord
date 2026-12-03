@@ -3997,6 +3997,24 @@ async def cancel_any_state(message: types.Message, state: FSMContext):
 #  /start
 # ────────────────────────────────────────────────
 
+@dp.message(Command("check_funpay"))
+async def check_funpay_chat(message: types.Message):
+    if not message.from_user or message.from_user.id not in ADMIN_IDS or message.chat.type != "private":
+        return
+    args = (message.text or "").split()[1:]
+    if (len(args) not in (2, 3) or not re.fullmatch(r"[a-zA-Z0-9]{8}", args[0])
+            or (len(args) == 3 and args[2].lower() != "отправить")):
+        return await message.answer(
+            "Проверить без отправки: /check_funpay НОМЕР НИК\n"
+            "Послать тестовое сообщение в этот чат: /check_funpay НОМЕР НИК отправить"
+        )
+    try:
+        result = await funpay_probe_order_chat(args[0].upper(), args[1], send=len(args) == 3)
+    except RuntimeError as exc:
+        result = f"Проверка FunPay: {exc}"
+    await message.answer(result)
+
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     if message.from_user.id not in ADMIN_IDS:
@@ -4409,15 +4427,6 @@ async def account_detail_action(message: types.Message, state: FSMContext):
         chat_id = row[45] if len(row) > 45 else None
         buyer_username = row[44] if len(row) > 44 else None
         order_id = row[40] if len(row) > 40 else None
-        golden_key = resolve_funpay_golden_key()
-        if not chat_id and buyer_username and golden_key:
-            try:
-                acc = _funpay_build_account_sync(golden_key, resolve_funpay_user_agent())
-                chat = acc.get_chat_by_name(buyer_username, True)
-                chat_id = getattr(chat, "id", None)
-            except Exception as e:
-                logging.error(f"order chat resolve error: {e}")
-
         code_type = "steam" if "steam" in txt else "faceit"
         if code_type == "faceit" and faceit_blocked:
             return await message.answer(
@@ -5448,7 +5457,7 @@ def funpay_status_text() -> str:
     auto_raise = "включён" if auto_enabled else "выключен"
     next_raise = get_funpay_next_auto_raise_in() if auto_enabled and golden_key else "не запланирован"
     return (
-        f"FunPayAPI: {'установлена' if FunPayAccount else 'не установлена'}\n"
+        f"Клиент FunPay: {funpay_backend_label()}\n"
         f"FunPay Golden Key: {'установлен' if golden_key else 'не установлен'}\n"
         f"FunPay User-Agent: {'установлен' if user_agent else 'не установлен'}\n"
         f"FunPay слушатель чата: {'активен' if FUNPAY_LISTENER_THREAD_STARTED else 'не активен'}\n"
@@ -6142,6 +6151,8 @@ from services.funpay_manager import (
     configure as configure_funpay_manager,
     run_funpay_io_worker,
     run_funpay_worker,
+    funpay_backend_label,
+    funpay_probe_order_chat,
     shutdown_funpay_engine,
     funpay_get_balance,
     funpay_get_order_record,

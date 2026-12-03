@@ -35,6 +35,7 @@ except Exception:
 try:
     from funpaybotengine import Bot as FunPayEngineBot
     from funpaybotengine import Dispatcher as FunPayEngineDispatcher
+    from funpaybotengine.client.default_hooks import ignore_locale_hook
 except Exception:
     FunPayEngineBot = None
     FunPayEngineDispatcher = None
@@ -262,12 +263,19 @@ async def _funpay_wait_for_global_cooldown_async(context: str) -> None:
 
 
 @asynccontextmanager
-async def _funpay_operation_guard(context: str):
+async def _funpay_operation_guard(context: str, *, wait_for_cooldown: bool = True):
     """
     Serialize FunPay send operations and keep a minimum gap between them.
     Prevents parallel FunPayBotEngine sessions when admin sends data/codes quickly.
     """
+    def check_cooldown():
+        remaining = _FUNPAY_GLOBAL_COOLDOWN_UNTIL_TS - time.monotonic()
+        if not wait_for_cooldown and remaining > 0:
+            raise FunPayRateLimitError(f"Действует пауза FunPay (HTTP 429), ещё {int(remaining) + 1} сек.")
+
+    check_cooldown()
     async with get_funpay_op_lock():
+        check_cooldown()
         await _funpay_wait_for_global_cooldown_async(context)
         global _FUNPAY_LAST_SEND_TS
         now_ts = time.monotonic()
@@ -352,10 +360,11 @@ def _funpay_is_rate_limit_error(exc: Exception) -> bool:
     response = getattr(exc, "response", None)
     for obj in (exc, response):
         for attr in ("status", "status_code"):
-            if getattr(obj, attr, None) == 429:
-                return True
-    text = str(exc)
-    return "429" in text or "Too Many Requests" in text
+            value = getattr(obj, attr, None)
+            if isinstance(value, int):
+                return value == 429
+    return bool(re.search(r"too many requests|(?:http|status(?: code)?|статус-код ответа)[:\s]+429\b",
+                          str(exc), re.IGNORECASE))
 
 
 def _funpay_is_network_error(exc: Exception) -> bool:
@@ -563,9 +572,13 @@ def _funpay_backend_mode() -> str:
 
 
 def _funpay_engine_backend_enabled() -> bool:
-    if FunPayEngineBot is None:
-        return False
-    return _funpay_backend_mode() in {"auto", "engine", "funpaybotengine"}
+    return _funpay_backend_mode() not in {"legacy", "api", "funpayapi"}
+
+
+def funpay_backend_label() -> str:
+    if _funpay_engine_backend_enabled():
+        return "FunPayBotEngine" if FunPayEngineBot else "FunPayBotEngine (не установлен)"
+    return "FunPayAPI (резервный режим)"
 
 
 async def _funpay_maybe_await(value):
@@ -593,8 +606,8 @@ async def _funpay_call_candidate_method(obj, method_names: tuple[str, ...], *arg
 
 async def _funpay_engine_build_bot_async(user_agent: str | None = None):
     global _FUNPAY_ENGINE_CLIENT, _FUNPAY_ENGINE_CLIENT_IDENTITY, _FUNPAY_ENGINE_CLIENT_LOOP
-    if not _funpay_engine_backend_enabled():
-        raise RuntimeError("FunPayBotEngine backend is disabled or unavailable")
+    if not _funpay_engine_backend_enabled() or FunPayEngineBot is None:
+        raise RuntimeError("FunPayBotEngine недоступен. Проверьте установку зависимостей.")
 
     golden_key = resolve_funpay_golden_key()
     if not golden_key:
@@ -620,6 +633,9 @@ async def _funpay_engine_build_bot_async(user_agent: str | None = None):
             raise RuntimeError("Installed FunPayBotEngine does not support configured User-Agent")
 
     client = FunPayEngineBot(**kwargs)
+    if hasattr(client, "set_on_locale_mismatch_hook"):
+        # The default hook executes the same method again, including a chat POST.
+        client.set_on_locale_mismatch_hook(ignore_locale_hook)
     _FUNPAY_ENGINE_CLIENT = client
     _FUNPAY_ENGINE_CLIENT_IDENTITY = identity
     _FUNPAY_ENGINE_CLIENT_LOOP = loop
@@ -704,11 +720,12 @@ async def _funpay_engine_resolve_order_record_async(
     user_agent: str | None = None,
     *,
     bot=None,
+    fresh: bool = False,
 ) -> dict:
     if bot is None:
         created_bot = await _funpay_engine_build_bot_async(user_agent)
         try:
-            return await _funpay_engine_resolve_order_record_async(order_id, user_agent, bot=created_bot)
+            return await _funpay_engine_resolve_order_record_async(order_id, user_agent, bot=created_bot, fresh=fresh)
         finally:
             await _funpay_engine_close_bot_async(created_bot)
 
@@ -717,384 +734,81 @@ async def _funpay_engine_resolve_order_record_async(
         return {"error": "Пустой order_id"}
 
     cached = _FUNPAY_ENGINE_ORDER_CACHE.get(normalized_id)
-    if cached and time.monotonic() - cached[0] < _FUNPAY_ORDER_CACHE_TTL_SECONDS:
+    if not fresh and cached and time.monotonic() - cached[0] < _FUNPAY_ORDER_CACHE_TTL_SECONDS:
         return dict(cached[1])
     _FUNPAY_ENGINE_ORDER_CACHE.pop(normalized_id, None)
 
-    candidate_method_sets = (
-        ("get_order", "getOrder", "get_order_page", "getOrderPage"),
-        ("getNewOrders", "getLastOrders"),
-        ("getDialogs",),
-    )
+    try:
+        page = await _funpay_engine_read_async(bot.get_order_page, normalized_id, retry_on_rate_limit=not fresh)
+    except FunPayRateLimitError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось прочитать заказ: {_engine_error_label(exc)}.") from None
 
-    debug: dict[str, Any] = {"matched": False, "backend": "funpaybotengine"}
-    available_methods = [name for name in (
-        "get_order",
-        "getOrder",
-        "get_order_page",
-        "getOrderPage",
-        "get_chat_by_name",
-        "get_chat_page",
-        "get_chat_history",
-        "getDialogs",
-        "getNewOrders",
-        "getLastOrders",
-    ) if hasattr(bot, name)]
+    if page.order_id != normalized_id:
+        raise RuntimeError("Номер на странице FunPay не совпадает с запрошенным заказом.")
+    chat = page.chat
+    if chat is None or not _private_chat_id(chat.id):
+        raise RuntimeError("На странице заказа FunPay нет ID чата покупателя. Сообщение не отправлено.")
 
-    for method_names in candidate_method_sets:
-        for method_name in method_names:
-            method = getattr(bot, method_name, None)
-            if method is None:
-                continue
-            try:
-                if method_name in {"getNewOrders", "getLastOrders", "getDialogs"}:
-                    payload = await _funpay_engine_read_async(method)
-                else:
-                    payload = await _funpay_engine_read_async(method, normalized_id)
-            except FunPayRateLimitError:
-                raise
-            except Exception as e:
-                debug.setdefault("lookup_errors", []).append(f"{method_name}:{e}")
-                continue
-
-            if not payload:
-                continue
-
-            if isinstance(payload, (list, tuple)):
-                candidates = payload
-            else:
-                candidates = [payload]
-
-            for candidate in candidates:
-                current_id = str(getattr(candidate, "id", "") or "").strip().upper()
-                text_parts = _funpay_collect_text_parts(
-                    candidate,
-                    [
-                        "id",
-                        "order_id",
-                        "orderNumber",
-                        "order_number",
-                        "number",
-                        "description",
-                        "title",
-                        "name",
-                        "subject",
-                        "label",
-                        "text",
-                        "last_message",
-                        "last_text",
-                        "status",
-                        "state",
-                        "price",
-                        "sum",
-                        "url",
-                        "link",
-                        "href",
-                        "order",
-                        "chat",
-                        "dialog",
-                        "dialog_page",
-                        "page",
-                        "data",
-                        "result",
-                        "item",
-                        "items",
-                        "message",
-                        "messages",
-                        "user",
-                        "buyer_obj",
-                        "seller",
-                        "chat_id",
-                        "dialog_id",
-                        "buyer_username",
-                        "buyer",
-                    ],
-                )
-                if current_id != normalized_id and not _funpay_candidate_matches_order_id(candidate, normalized_id, text_parts):
-                    continue
-                buyer_username = getattr(candidate, "buyer_username", None) or getattr(candidate, "buyer", None)
-                chat_id = getattr(candidate, "chat_id", None) or getattr(candidate, "dialog_id", None)
-                chat_target = candidate if hasattr(candidate, "send_message") else None
-                if chat_id is None:
-                    chat_obj = getattr(candidate, "chat", None) or getattr(candidate, "dialog", None) or getattr(candidate, "chat_page", None)
-                    if chat_target is None and chat_obj is not None:
-                        chat_target = chat_obj
-                    chat_id = getattr(chat_obj, "id", None) if chat_obj is not None else None
-                if chat_target is None and chat_id is None:
-                    resolved_chat_target = await _funpay_engine_resolve_chat_target_from_order_async(candidate)
-                    if resolved_chat_target is not None:
-                        chat_target = resolved_chat_target
-                        chat_id = _funpay_extract_chat_id(chat_target)
-                order_status = getattr(candidate, "status", None) or getattr(candidate, "state", None)
-                order_price = getattr(candidate, "price", None) or getattr(candidate, "sum", None)
-                result = {
-                    "id": current_id or normalized_id,
-                    "description": " | ".join(text_parts),
-                    "buyer_username": buyer_username,
-                    "chat_id": chat_id,
-                    "chat_target": chat_target,
-                    "status": _ctx().normalize_db_text(order_status),
-                    "price": _ctx().normalize_db_text(order_price),
-                    "is_faceit": _funpay_detect_faceit_from_text(text_parts),
-                    "debug": {
-                        "matched": True,
-                        "source": f"funpaybotengine:{method_name}",
-                        "available_methods": available_methods,
-                        "text_parts": text_parts[:10],
-                    },
-                }
-                if result.get("chat_id") is not None:
-                    cached_result = {**result, "chat_target": None}
-                    _FUNPAY_ENGINE_ORDER_CACHE[normalized_id] = (time.monotonic(), cached_result)
-                return result
-
-    chat_page_method_names = ("get_chat_page", "get_chat_history", "get_chat")
-    for method_name in chat_page_method_names:
-        method = getattr(bot, method_name, None)
-        if method is None:
-            continue
-        try:
-            chat_payload = await _funpay_engine_read_async(method, normalized_id)
-        except FunPayRateLimitError:
-            raise
-        except TypeError:
-            try:
-                chat_payload = await _funpay_engine_read_async(method)
-            except FunPayRateLimitError:
-                raise
-            except Exception as e:
-                debug.setdefault("chat_lookup_errors", []).append(f"{method_name}:{e}")
-                continue
-        except Exception as e:
-            debug.setdefault("chat_lookup_errors", []).append(f"{method_name}:{e}")
-            continue
-
-        if not chat_payload:
-            continue
-
-        chat_target = chat_payload
-        chat_id = _funpay_extract_chat_id(chat_payload)
-        text_parts = _funpay_collect_text_parts(
-            chat_payload,
-            [
-                "id",
-                "chat_id",
-                "dialog_id",
-                "order_id",
-                "orderNumber",
-                "order_number",
-                "number",
-                "description",
-                "title",
-                "name",
-                "subject",
-                "text",
-                "last_message",
-                "last_text",
-                "order",
-                "chat",
-                "dialog",
-                "dialog_page",
-                "page",
-                "data",
-                "result",
-                "item",
-                "items",
-                "message",
-                "messages",
-                "buyer_username",
-                "buyer",
-                "username",
-                "user",
-                "seller",
-            ],
-        )
-        result = {
-            "id": normalized_id,
-            "description": " | ".join(text_parts),
-            "buyer_username": getattr(chat_payload, "buyer_username", None) or getattr(chat_payload, "buyer", None),
-            "chat_id": chat_id,
-            "chat_target": chat_target,
-            "status": _ctx().normalize_db_text(getattr(chat_payload, "status", None) or getattr(chat_payload, "state", None)),
-            "price": _ctx().normalize_db_text(getattr(chat_payload, "price", None) or getattr(chat_payload, "sum", None)),
-            "is_faceit": _funpay_detect_faceit_from_text(text_parts),
-            "debug": {
-                "matched": True,
-                "source": f"chat_lookup:{method_name}",
-                "available_methods": available_methods,
-                "text_parts": text_parts[:10],
-            },
-        }
-        return result
-
-    return {
-        "id": normalized_id,
-        "description": "",
-        "buyer_username": None,
-        "chat_id": None,
-        "chat_target": None,
-        "status": None,
-        "price": None,
-        "is_faceit": False,
-        "debug": {
-            "matched": False,
-            "backend": "funpaybotengine",
-            "available_methods": available_methods,
-            "lookup_errors": debug.get("lookup_errors", []),
-        },
+    title = page.short_description or ""
+    # Price is informational: missing or unparseable money must not block delivery.
+    try:
+        amount = page.order_total
+        price = str(amount.value) if amount is not None else None
+    except (ValueError, TypeError, AttributeError):
+        price = None
+    record = {
+        "id": normalized_id, "description": title,
+        "chat_id": chat.id, "buyer_username": chat.interlocutor.username if chat.interlocutor else None,
+        "status": page.order_status.name, "price": price,
+        "is_faceit": _funpay_detect_faceit_from_text([title]),
+        "debug": {"matched": True, "source": "funpaybotengine:get_order_page"},
     }
+    _FUNPAY_ENGINE_ORDER_CACHE[normalized_id] = (time.monotonic(), record)
+    return dict(record)
 
 
-async def _funpay_engine_resolve_chat_id_async(bot, buyer_username: str | None) -> int | str | None:
-    buyer_username = (buyer_username or "").strip()
-    if not buyer_username:
+def _private_chat_id(value) -> int | None:
+    if isinstance(value, bool) or not re.fullmatch(r"[1-9][0-9]*", str(value)):
         return None
-    for method_name in ("get_chat_by_name", "get_chat_page", "get_chat_history"):
-        method = getattr(bot, method_name, None)
-        if method is None:
-            continue
-        try:
-            try:
-                payload = await _funpay_engine_read_async(method, buyer_username, True, retry_on_rate_limit=False)
-            except TypeError:
-                payload = await _funpay_engine_read_async(method, buyer_username, retry_on_rate_limit=False)
-        except FunPayRateLimitError:
-            raise
-        except Exception:
-            continue
-        chat_id = _funpay_extract_chat_id(payload)
-        if chat_id is not None:
-            return chat_id
-    return None
+    return int(value)
 
 
-async def _funpay_engine_resolve_chat_target_from_order_async(order_obj) -> Any | None:
-    if order_obj is None:
-        return None
-    if hasattr(order_obj, "send_message"):
-        return order_obj
-
-    for method_name in ("get_chat_page", "get_chat_history", "get_chat"):
-        method = getattr(order_obj, method_name, None)
-        if method is None:
-            continue
-        try:
-            target = await _funpay_engine_read_async(method)
-        except FunPayRateLimitError:
-            raise
-        except TypeError:
-            try:
-                target = await _funpay_engine_read_async(method, order_obj)
-            except FunPayRateLimitError:
-                raise
-            except Exception:
-                continue
-        except Exception:
-            continue
-        if target is not None:
-            return target
-    return None
+def _engine_error_label(exc: Exception) -> str:
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return f"HTTP {int(status)}"
+    return type(exc).__name__
 
 
-async def _funpay_engine_resolve_chat_target_async(bot, chat_id: int | str | None, buyer_username: str | None = None):
-    if buyer_username:
-        for method_name in ("get_chat_by_name", "get_chat_page", "get_chat_history"):
-            method = getattr(bot, method_name, None)
-            if method is None:
-                continue
-            try:
-                try:
-                    target = await _funpay_engine_read_async(method, buyer_username, True, retry_on_rate_limit=False)
-                except TypeError:
-                    target = await _funpay_engine_read_async(method, buyer_username, retry_on_rate_limit=False)
-                if target is not None:
-                    return target
-            except FunPayRateLimitError:
-                raise
-            except Exception:
-                continue
-
-    if chat_id is not None:
-        for method_name in ("get_chat_page", "get_chat_history", "get_chat"):
-            method = getattr(bot, method_name, None)
-            if method is None:
-                continue
-            try:
-                target = await _funpay_engine_read_async(method, chat_id, retry_on_rate_limit=False)
-                if target is not None:
-                    return target
-            except FunPayRateLimitError:
-                raise
-            except Exception:
-                continue
-    return None
-
-
-async def _funpay_engine_send_message_async(
-    bot,
-    chat_id: int | str | None,
-    message_text: str,
-    *,
-    buyer_username: str | None = None,
-    context: str,
-    allow_buyer_lookup: bool = False,
-) -> None:
-    message_text = _funpay_sanitize_message_text(message_text)
-    target = None
-    if chat_id is not None:
-        target = await _funpay_engine_resolve_chat_target_async(bot, chat_id, None)
-    if target is None and allow_buyer_lookup:
-        target = await _funpay_engine_resolve_chat_target_async(bot, None, buyer_username)
-    candidate_targets = [target, chat_id]
-    if allow_buyer_lookup and buyer_username:
-        candidate_targets.append(buyer_username)
-    send_method_names = ("send_message", "send", "message")
-
-    for candidate in candidate_targets:
-        if candidate is None:
-            continue
-        if hasattr(candidate, "send_message"):
-            try:
-                await _funpay_maybe_await(candidate.send_message(message_text))
-                return
-            except Exception as e:
-                if _funpay_is_rate_limit_error(e):
-                    raise _funpay_note_rate_limit(e, context) from e
-                if "NoneType" in str(e) and "text" in str(e):
-                    logging.warning("FunPay %s sent, but engine raised harmless error: %s", context, e)
-                    return
-        for method_name in send_method_names:
-            method = getattr(bot, method_name, None)
-            if method is None:
-                continue
-            try:
-                await _funpay_maybe_await(method(candidate, message_text))
-                return
-            except Exception as e:
-                if _funpay_is_rate_limit_error(e):
-                    raise _funpay_note_rate_limit(e, context) from e
-                if "NoneType" in str(e) and "text" in str(e):
-                    logging.warning("FunPay %s sent, but engine raised harmless error: %s", context, e)
-                    return
-    raise RuntimeError(f"Не удалось отправить сообщение через FunPayBotEngine: {context}")
-
-
-async def _funpay_engine_send_message_to_target_async(target, message_text: str, *, context: str) -> None:
-    message_text = _funpay_sanitize_message_text(message_text)
+async def _funpay_engine_send_message_async(bot, chat_id, message_text: str, *, context: str) -> int:
+    target = _private_chat_id(chat_id)
     if target is None:
-        raise RuntimeError(f"No FunPay target available for {context}")
+        raise RuntimeError("Нет проверенного ID чата FunPay. Сообщение не отправлено.")
+    text = _funpay_sanitize_message_text(message_text)
+    try:
+        receipt = await bot.send_message(target, text=text)
+    except Exception as exc:
+        if _funpay_is_rate_limit_error(exc):
+            raise _funpay_note_rate_limit(exc, context) from None
+        # A failed response can follow a successful POST. Never replay a send.
+        raise RuntimeError(f"Доставка не подтверждена ({_engine_error_label(exc)}). "
+                           "Проверьте чат заказа перед повтором.") from None
 
-    if hasattr(target, "send_message"):
-        try:
-            await _funpay_maybe_await(target.send_message(message_text))
-            return
-        except Exception as e:
-            if "NoneType" in str(e) and "text" in str(e):
-                logging.warning("FunPay %s sent, but engine raised harmless error: %s", context, e)
-                return
-            raise
-
-    raise RuntimeError(f"Target does not support send_message for {context}")
+    message_id = getattr(receipt, "id", None)
+    receipt_chat = getattr(receipt, "chat_id", None)
+    sender = getattr(receipt, "sender_id", None)
+    echoed = (getattr(receipt, "text", None) or "").replace("[a][/a]", "").replace("\r\n", "\n")
+    # HTML can collapse line breaks, but spaces inside a login or code are significant.
+    expected = text.replace("\r\n", "\n")
+    if (type(message_id) is not int or message_id <= 0
+            or _private_chat_id(receipt_chat) != target
+            or (sender is not None and sender != bot.userid)
+            or echoed not in {expected, re.sub(r"\n+", "\n", expected), expected.replace("\n", "")}):
+        raise RuntimeError("FunPay не подтвердил отправленное сообщение. Проверьте чат перед повтором.")
+    logging.info("FunPay engine: %s acknowledged, chat_id=%d message_id=%d", context, target, message_id)
+    return message_id
 
 
 def _funpay_resolve_chat_by_buyer_name(acc, buyer_username: str | None) -> int | str | None:
@@ -2076,6 +1790,34 @@ def _funpay_raise_all_lots_sync(
     }
 
 
+@dataclass(frozen=True)
+class _BalanceView:
+    total_rub: float
+    available_rub: float
+    total_usd: float
+    available_usd: float
+    total_eur: float
+    available_eur: float
+
+
+async def _engine_balance(bot) -> dict:
+    # This SDK exposes both total and withdrawable amounts on a public offer.
+    lot = os.getenv("FUNPAY_BALANCE_LOT_ID") or "18853876"
+    if not re.fullmatch(r"[1-9][0-9]*", lot):
+        raise ValueError("FUNPAY_BALANCE_LOT_ID должен быть положительным числом.")
+    try:
+        page = await _funpay_engine_read_async(bot.get_offer_page, int(lot), retry_on_rate_limit=False)
+        b = page.user_balance
+        balance = _BalanceView(b.total_rub, b.withdrawable_rub, b.total_usd,
+                               b.withdrawable_usd, b.total_eur, b.withdrawable_eur)
+    except FunPayRateLimitError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось прочитать баланс ({_engine_error_label(exc)}). "
+                           "Проверьте доступность публичного лота FUNPAY_BALANCE_LOT_ID.") from None
+    return {"username": bot.username, "id": bot.userid, "balance": balance}
+
+
 async def funpay_get_balance() -> dict:
     golden_key = resolve_funpay_golden_key()
     if not golden_key:
@@ -2083,7 +1825,10 @@ async def funpay_get_balance() -> dict:
 
     user_agent = resolve_funpay_user_agent()
     try:
-        async with _funpay_operation_guard("funpay_get_balance"):
+        engine = _funpay_engine_backend_enabled()
+        async with _funpay_operation_guard("funpay_get_balance", wait_for_cooldown=not engine):
+            if engine:
+                return await _engine_balance(await _funpay_engine_build_bot_async(user_agent))
             return await _funpay_submit_io_job("funpay_get_balance", _funpay_fetch_balance_sync, golden_key, user_agent)
     except Exception as e:
         if _funpay_is_network_error(e):
@@ -2091,6 +1836,43 @@ async def funpay_get_balance() -> dict:
                     "Повторите проверку баланса позже. Если ошибка сохраняется, "
                     "нужно проверить доступ к funpay.com с хостинга."}
         return {"error": str(e)}
+
+
+async def _engine_raise_lots(bot) -> dict:
+    if not bot.initialized:
+        await _funpay_engine_read_async(bot.update, retry_on_rate_limit=False)
+    profile = await _funpay_engine_read_async(bot.get_profile_page, bot.userid, retry_on_rate_limit=False)
+    if profile.user_id != bot.userid:
+        raise RuntimeError("FunPay вернул профиль другого продавца.")
+    # Only raise active offers of this seller, not every game in the catalog.
+    own = {sid for kind, group in (profile.offers or {}).items() if kind.name == "OFFERS"
+           for sid, lots in group.items() if lots}
+    groups = []
+    for category in await bot.storage.get_categories():
+        ids = tuple(s.id for s in category.subcategories if s.type.name == "OFFERS" and s.id in own)
+        if ids:
+            groups.append((category, ids))
+    count = len(groups)
+    offset = _FUNPAY_AUTO_RAISE_ROTATION_OFFSET % count if count else 0
+    selected = (groups[offset:] + groups[:offset])[:_FUNPAY_AUTO_RAISE_MAX_CATEGORIES_PER_RUN]
+    raised, errors = [], []
+    for i, (category, ids) in enumerate(selected):
+        if i:
+            await asyncio.sleep(random.uniform(_FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MIN_SECONDS,
+                                               _FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MAX_SECONDS))
+        try:
+            result = await bot.raise_offers(category.id, *ids)
+            if result.error:
+                errors.append(f"{category.name}: подъём отклонён, ожидание {result.wait} сек.")
+            else:
+                raised.append({"category_id": category.id, "category_name": category.name})
+        except Exception as exc:
+            if _funpay_is_rate_limit_error(exc):
+                raise _funpay_note_rate_limit(exc, "raise_offers") from None
+            errors.append(f"{category.name}: {_engine_error_label(exc)}")
+    return {"username": bot.username, "id": bot.userid, "total_categories": count,
+            "selected_categories": len(selected), "processed_categories": len(raised),
+            "rotation_offset": offset, "raised": raised, "errors": errors}
 
 
 async def funpay_raise_all_lots() -> dict:
@@ -2102,16 +1884,14 @@ async def funpay_raise_all_lots() -> dict:
     user_agent = resolve_funpay_user_agent()
     try:
         async with _funpay_operation_guard("funpay_raise_all_lots"):
-            result = await _funpay_submit_io_job(
-                "funpay_raise_all_lots",
-                _funpay_raise_all_lots_sync,
-                golden_key,
-                user_agent,
-                _FUNPAY_AUTO_RAISE_MAX_CATEGORIES_PER_RUN,
-                _FUNPAY_AUTO_RAISE_ROTATION_OFFSET,
-                _FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MIN_SECONDS,
-                _FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MAX_SECONDS,
-            )
+            if _funpay_engine_backend_enabled():
+                result = await _engine_raise_lots(await _funpay_engine_build_bot_async(user_agent))
+            else:
+                result = await _funpay_submit_io_job(
+                    "funpay_raise_all_lots", _funpay_raise_all_lots_sync, golden_key, user_agent,
+                    _FUNPAY_AUTO_RAISE_MAX_CATEGORIES_PER_RUN, _FUNPAY_AUTO_RAISE_ROTATION_OFFSET,
+                    _FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MIN_SECONDS, _FUNPAY_AUTO_RAISE_REQUEST_PAUSE_MAX_SECONDS,
+                )
         total_categories = int(result.get("total_categories") or 0)
         selected_categories = int(result.get("selected_categories") or 0)
         if total_categories > 0 and selected_categories > 0:
@@ -2211,6 +1991,25 @@ async def funpay_get_order_record(order_id: str, user_agent: str | None = None) 
         )
 
 
+async def funpay_probe_order_chat(order_id: str, buyer: str, *, send: bool = False) -> str:
+    if not _funpay_engine_backend_enabled():
+        return "Проверка предназначена для FunPayBotEngine, сейчас выбран резервный клиент."
+    async with _funpay_operation_guard("check_chat", wait_for_cooldown=False):
+        bot = await _funpay_engine_build_bot_async()
+        order = await _funpay_engine_resolve_order_record_async(order_id, bot=bot, fresh=True)
+        actual = order.get("buyer_username")
+        if not actual or actual.casefold() != buyer.casefold():
+            return "Покупатель не совпадает или не определён. Ничего не отправлено."
+        chat_id = order["chat_id"]
+        details = f"Заказ {order['id']}, покупатель {actual}, чат {chat_id}."
+        if not send:
+            return f"{details} Ничего не отправлено."
+        mid = await _funpay_engine_send_message_async(
+            bot, chat_id, f"Проверка связи по заказу {order['id']}. Отвечать не нужно.", context="check_chat",
+        )
+        return f"{details} FunPay подтвердил тестовое сообщение: message_id={mid}."
+
+
 async def funpay_send_chat_message(chat_id: int | str, message_text: str, user_agent: str | None = None) -> None:
     golden_key = resolve_funpay_golden_key()
     if not golden_key:
@@ -2222,10 +2021,6 @@ async def funpay_send_chat_message(chat_id: int | str, message_text: str, user_a
                 bot = await _funpay_engine_build_bot_async(user_agent)
                 await _funpay_engine_send_message_async(bot, chat_id, message_text, context="chat message")
                 return
-            except FunPayRateLimitError:
-                raise
-            except Exception as e:
-                logging.warning("FunPayBotEngine chat send fallback to FunPayAPI: %s", _funpay_describe_response_error(e))
             finally:
                 await _funpay_engine_close_bot_async(bot)
         await _funpay_submit_io_job("funpay_send_chat_message", _funpay_send_chat_message_sync, chat_id, message_text, user_agent)
@@ -2283,13 +2078,12 @@ async def _funpay_send_initial_order_message_impl(
             order = await _funpay_engine_resolve_order_record_async(normalized_id, user_agent, bot=bot)
             if order.get("error"):
                 raise RuntimeError(order["error"])
+            if order.get("status") == "REFUNDED":
+                return {"error": "По данным FunPay заказ возвращён. Стартовые данные не отправлены."}
 
             buyer_username = order.get("buyer_username") or fallback_buyer_username
-            chat_id = order.get("chat_id") or fallback_chat_id
-            chat_target = order.get("chat_target")
-            if chat_id is None and chat_target is not None:
-                chat_id = _funpay_extract_chat_id(chat_target)
-            if chat_target is None and chat_id is None:
+            chat_id = order.get("chat_id")
+            if chat_id is None:
                 raise RuntimeError(
                     "Не удалось определить чат заказа\n"
                     + _funpay_format_order_debug_text(
@@ -2341,16 +2135,15 @@ async def _funpay_send_initial_order_message_impl(
                     f"Faceit пароль: {faceit_password_display}",
                 ])
 
-            await _funpay_engine_send_message_async(
+            message_id = await _funpay_engine_send_message_async(
                 bot,
                 chat_id,
                 "\n".join(order_text_lines),
-                buyer_username=None,
                 context="initial order message",
-                allow_buyer_lookup=False,
             )
             return {
                 "success": True,
+                "message_id": message_id,
                 "chat_id": chat_id,
                 "buyer_username": buyer_username,
                 "order_id": order.get("id"),
@@ -2436,17 +2229,14 @@ async def _funpay_send_code_to_order_impl(
                 order = await _funpay_engine_resolve_order_record_async(normalized_id, user_agent, bot=bot)
                 if order.get("error"):
                     raise RuntimeError(order["error"])
+                if order.get("status") == "REFUNDED":
+                    return {"error": "По данным FunPay заказ возвращён. Код не отправлен."}
 
             if code_type == "faceit" and normalized_id and not order.get("is_faceit"):
                 return {"error": "Этот заказ не FACEIT, код Faceit не требуется."}
 
             buyer_username = order.get("buyer_username") or fallback_buyer_username
-            chat_id = order.get("chat_id") or fallback_chat_id
-            chat_target = order.get("chat_target")
-            if chat_id is None and chat_target is not None:
-                chat_id = _funpay_extract_chat_id(chat_target)
-            if chat_id is None and buyer_username:
-                chat_id = await _funpay_engine_resolve_chat_id_async(bot, buyer_username)
+            chat_id = order.get("chat_id")
             if chat_id is None:
                 raise RuntimeError(
                     "Не удалось определить чат заказа\n"
@@ -2489,15 +2279,13 @@ async def _funpay_send_code_to_order_impl(
             else:
                 return {"error": "Неизвестный тип кода"}
 
-            await _funpay_engine_send_message_async(
+            message_id = await _funpay_engine_send_message_async(
                 bot,
                 chat_id,
                 message_text,
-                buyer_username=buyer_username,
                 context="order code",
-                allow_buyer_lookup=bool(buyer_username and chat_id is None),
             )
-            return {"success": True, "chat_id": chat_id, "buyer_username": buyer_username, "code_type": code_type, "code": code}
+            return {"success": True, "message_id": message_id, "chat_id": chat_id, "buyer_username": buyer_username, "code_type": code_type, "code": code}
         except Exception as e:
             logging.error("FunPayBotEngine code send error: %s", _funpay_describe_response_error(e))
             return {"error": f"FunPayBotEngine code send error: {_funpay_describe_response_error(e)}"}
@@ -2617,9 +2405,10 @@ async def run_funpay_worker() -> None:
                     await asyncio.sleep(10)
                     continue
                 now_ts = asyncio.get_running_loop().time()
-                if _FUNPAY_SESSION_REFRESH_NEXT_RUN_TS <= 0:
+                legacy = not _funpay_engine_backend_enabled()
+                if legacy and _FUNPAY_SESSION_REFRESH_NEXT_RUN_TS <= 0:
                     _schedule_next_funpay_session_refresh(now_ts, "warmup")
-                if now_ts >= _FUNPAY_SESSION_REFRESH_NEXT_RUN_TS:
+                if legacy and now_ts >= _FUNPAY_SESSION_REFRESH_NEXT_RUN_TS:
                     user_agent = resolve_funpay_user_agent()
                     try:
                         async with _funpay_operation_guard("session_refresh"):
