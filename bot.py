@@ -17,6 +17,7 @@ import random
 import threading
 from zoneinfo import ZoneInfo
 
+from services.faceit_elo import FaceitEloCache, ensure_elo_columns
 from services.funpay_checks import valid_agent
 
 import aiohttp
@@ -28,6 +29,7 @@ from aiogram.filters import Command, StateFilter
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton, CopyTextButton
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
+from aiogram.utils.formatting import Text, Bold, as_list
 
 try:
     from FunPayAPI import Account as FunPayAccount
@@ -851,6 +853,7 @@ def status_menu_kb() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text="Статистика аренд")],
             [KeyboardButton(text="Проверка блокировок Faceit")],
+            [KeyboardButton(text="Обновить Elo FACEIT")],
             [KeyboardButton(text="Назад")],
         ],
         resize_keyboard=True
@@ -2065,7 +2068,7 @@ def extract_faceit_nickname(faceit_url: str | None) -> str | None:
     return raw
 
 
-async def fetch_faceit_profile_stats(faceit_url: str | None) -> dict:
+async def fetch_faceit_profile_stats(faceit_url: str | None, *, cs2_only: bool = False) -> dict:
     nickname = extract_faceit_nickname(faceit_url)
     if not nickname:
         return {"nickname": None, "player_id": None, "elo": None, "level": None, "error": None}
@@ -2087,15 +2090,15 @@ async def fetch_faceit_profile_stats(faceit_url: str | None) -> dict:
                         return None, None, f"HTTP {response.status}"
                     data = await response.json()
         except Exception as e:
-            return None, None, str(e)
+            return None, None, str(e) or type(e).__name__
 
         games = data.get("games") or {}
         player_id = data.get("player_id") or data.get("user_id") or data.get("id")
-        payload = games.get("cs2") or games.get("csgo") or {}
+        payload = games.get("cs2") or ({} if cs2_only else games.get("csgo")) or {}
         return payload, player_id, None
 
     game, player_id, error = await fetch_for_game("cs2")
-    if not game:
+    if not game and not cs2_only:
         fallback_game, fallback_player_id, fallback_error = await fetch_for_game("csgo")
         if fallback_game:
             game = fallback_game
@@ -2117,6 +2120,9 @@ async def fetch_faceit_profile_stats(faceit_url: str | None) -> dict:
         "level": level,
         "error": error,
     }
+
+
+faceit_elo_cache = FaceitEloCache(conn, fetch_faceit_profile_stats, resolve_faceit_api_key, lambda: DB_MAINTENANCE)
 
 
 def parse_iso_datetime(value: str | None) -> datetime | None:
@@ -3478,7 +3484,7 @@ def build_accounts_list_kb(rows_data: list[dict]) -> ReplyKeyboardMarkup:
         ],
         [KeyboardButton(text="🎯 FunPay")],
     ]
-    account_rows = [[KeyboardButton(text=acc["login"])] for acc in rows_data]
+    account_rows = [[KeyboardButton(text=acc.get("button_label", acc["login"]))] for acc in rows_data]
     account_rows.append([KeyboardButton(text="Отмена")])
     return ReplyKeyboardMarkup(
         keyboard=filter_rows + account_rows,
@@ -3981,6 +3987,7 @@ def restore_database_from_file(backup_path: str) -> None:
     ensure_steam_presence_columns()
     ensure_account_note_columns()
     ensure_funpay_order_columns()
+    ensure_elo_columns(conn)
     migrate_encryption()
 
 # ────────────────────────────────────────────────
@@ -4180,7 +4187,8 @@ async def render_accounts_list(message: types.Message, state: FSMContext, filter
                faceit_blocked, faceit_block_ends_at,
                steam_blocked, steam_block_ends_at,
                steam_presence_state, steam_presence_game,
-               funpay_order_id, funpay_order_status
+               funpay_order_id, funpay_order_status,
+               CASE WHEN faceit_elo_url = faceit_url THEN faceit_elo END
           FROM accounts
          ORDER BY steam_login
         """
@@ -4193,6 +4201,7 @@ async def render_accounts_list(message: types.Message, state: FSMContext, filter
     lines = []
     rows_data = []
     total_count = len(rows)
+    logins = {row[1] for row in rows}
     for (
         aid,
         login,
@@ -4209,6 +4218,7 @@ async def render_accounts_list(message: types.Message, state: FSMContext, filter
         steam_presence_game,
         funpay_order_id,
         funpay_order_status,
+        elo,
     ) in rows:
         package = None
         if (st or "").strip().lower() == "free":
@@ -4242,11 +4252,21 @@ async def render_accounts_list(message: types.Message, state: FSMContext, filter
         if not account_matches_list_filter(row_data, package, filter_key):
             continue
 
+        if elo is not None:
+            label = f"{login} · {elo} Elo"
+            if label not in logins:
+                row_data["button_label"] = label
         rows_data.append(row_data)
 
         has_blocks = bool(faceit_blocked) or bool(steam_blocked)
         prefix = "🔴" if st == "busy" else ("🔒" if has_blocks else "🟢")
-        parts = [f"{prefix} {login}"]
+        title = Text(f"{prefix} {login}")
+        if any(value and str(value).strip() for value in (faceit_url, faceit_email, faceit_password)):
+            if elo is not None:
+                title += Text(" · ", Bold(f"{elo} Elo"))
+            else:
+                title += Text(" · Elo: нет данных" if (faceit_url or "").strip() else " · Elo: нет ссылки")
+        parts = []
 
         if st == "free":
             parts.append(rent_package_label(package) if package else "не сдаётся")
@@ -4276,7 +4296,7 @@ async def render_accounts_list(message: types.Message, state: FSMContext, filter
                 order_part += f" ({funpay_order_status})"
             parts.append(order_part)
 
-        lines.append(" | ".join(parts))
+        lines.append(as_list(title, *parts, sep=" | "))
 
     kb = build_accounts_list_kb(rows_data)
     await state.set_state(AccountDetails.select_account)
@@ -4293,16 +4313,19 @@ async def render_accounts_list(message: types.Message, state: FSMContext, filter
         )
         return
 
-    await message.answer(
-        (
-            f"📦 Аккаунты\n"
-            f"Фильтр: {account_list_filter_label(filter_key)}\n"
-            f"Показано: {len(rows_data)} из {total_count}\n\n"
-            + ("\n".join(lines) or "Пусто")
-            + "\n\nВыберите фильтр или аккаунт для просмотра данных:"
-        ),
-        reply_markup=kb,
-    )
+    header = Text(f"📦 Аккаунты\nФильтр: {account_list_filter_label(filter_key)}\n"
+                  f"Показано: {len(rows_data)} из {total_count}\n")
+    footer = Text("\nВыберите фильтр или аккаунт для просмотра данных:")
+    page, size = [header], len(header)
+    for line in lines:
+        if len(line) > 3700:
+            line = Text(line.render()[0][:1800], "…")
+        if size + len(line) + len(footer) + 2 > 4096:
+            await message.answer(**as_list(*page).as_kwargs())
+            page, size = [], 0
+        page.append(line)
+        size += len(line) + 1
+    await message.answer(**as_list(*page, footer).as_kwargs(), reply_markup=kb)
 
 
 @dp.message(StateFilter(AccountDetails.select_account))
@@ -4319,7 +4342,7 @@ async def show_account_details(message: types.Message, state: FSMContext):
         await state.clear()
         return await message.answer("Возврат в меню.", reply_markup=main_menu)
 
-    chosen = next((r for r in rows if r.get("login") == login), None)
+    chosen = next((r for r in rows if login in (r["login"], r.get("button_label"))), None)
     if chosen is None:
         await state.clear()
         return await message.answer("Аккаунт не найден.", reply_markup=main_menu)
@@ -4330,7 +4353,7 @@ async def show_account_details(message: types.Message, state: FSMContext):
         await state.clear()
         return await message.answer("Ошибка: аккаунт не найден в базе.", reply_markup=main_menu)
 
-    await state.update_data(selected_id=aid, selected_login=login)
+    await state.update_data(selected_id=aid, selected_login=chosen["login"])
     await state.set_state(AccountDetails.view_action)
     await message.answer(await build_account_details_text(row), reply_markup=detail_actions_kb())
 
@@ -5403,6 +5426,13 @@ async def status_menu_actions(message: types.Message, state: FSMContext):
         text = get_rent_statistics_text()
         return await message.answer(text, reply_markup=status_menu_kb())
 
+    if txt == "обновить elo faceit":
+        if not message.from_user or message.from_user.id not in ADMIN_IDS:
+            return
+        await message.answer("Проверяю Elo FACEIT для аккаунтов со ссылкой или ником…")
+        report = await faceit_elo_cache.refresh(force=True)
+        return await message.answer(report.summary() + "\nАктуальные значения: «Аккаунты».")
+
     if txt == "проверка блокировок faceit":
         clean_expired_faceit_blocks()
         clean_expired_steam_blocks()
@@ -6211,6 +6241,7 @@ async def main():
     ensure_steam_presence_columns()
     ensure_account_note_columns()
     ensure_funpay_order_columns()
+    ensure_elo_columns(conn)
     migrate_encryption()
     FACEIT_API_KEY = resolve_faceit_api_key()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -6242,9 +6273,12 @@ async def main():
     asyncio.create_task(run_funpay_worker())
     dp.shutdown.register(shutdown_funpay_engine)
     print("Бот запущен")
+    elo_task = asyncio.create_task(faceit_elo_cache.run(), name="faceit-elo")
     try:
         await dp.start_polling(bot, allowed_updates=["message"])
     finally:
+        elo_task.cancel()
+        await asyncio.gather(elo_task, return_exceptions=True)
         try:
             await bot.session.close()
         except Exception as e:
